@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "openvino/pass/make_stateful.hpp"
 #include "openvino/opsets/opset12.hpp"
 #include "openvino/opsets/opset13.hpp"
+#include "openvino/runtime/infer_request.hpp"
 
 namespace onnxruntime {
 namespace openvino_ep {
@@ -29,6 +31,13 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
                       const std::vector<std::string>& key_value_input_names,
                       int gather_dim,
                       const bool should_add_kvcache_reorder = false);
+
+std::optional<std::string> ValidateKVCacheReorderStates(ov::InferRequest& infer_request,
+                                                        size_t kv_num_heads,
+                                                        size_t kv_head_size,
+                                                        const std::vector<int32_t>& src_indices,
+                                                        const std::vector<int32_t>& dst_indices,
+                                                        size_t& out_batch_size);
 
 void MakeStateful(std::shared_ptr<ov::Model>& ov_model,
                   const std::map<std::string, std::string>& input_output_map);

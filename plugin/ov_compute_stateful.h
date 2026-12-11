@@ -41,7 +41,7 @@ struct OvComputeInfoStateful : OvComputeInfo {
                                      TransformationPipeline transformations,
                                      const std::shared_ptr<SharedContext>& shared_context);
   OrtStatus* PrepareKVCacheReorderInputs(ov::InferRequest& infer_request);
-  OrtStatus* CleanReorderKVCacheStatus();
+  void CleanReorderKVCacheStatus();
 
   std::unique_ptr<WrappedInferRequest> _infer_request;
 

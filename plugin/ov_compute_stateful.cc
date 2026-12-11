@@ -293,7 +293,7 @@ OrtStatus* OvComputeInfoStateful::StatefulPostCompileInit(const OvDevice& ov_dev
 }
 
 OrtStatus* OvComputeInfoStateful::PostInfer() {
-  OVEP_RETURN_IF_ERROR(CleanReorderKVCacheStatus());
+  CleanReorderKVCacheStatus();
   return nullptr;
 }
 
@@ -470,28 +470,53 @@ OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& 
   const size_t kv_num_heads = dst_shape[1];
   const size_t kv_head_size = dst_shape[3];
 
+  const size_t dst_batch = dst_shape[0] > 0 ? dst_shape[0] : 1;
+
   if (!kv_src_indices_.empty()) {
-    OVEP_ENFORCE(kv_src_indices_.size() == kv_dst_indices_.size(),
-                 "KV cache reorder source and destination index counts must match");
+    size_t runtime_batch = 1;
+    if (auto validation_error = ValidateKVCacheReorderStates(
+            infer_request, kv_num_heads, kv_head_size, kv_src_indices_, kv_dst_indices_, runtime_batch)) {
+      CleanReorderKVCacheStatus();
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, validation_error->c_str());
+    }
 
     ov::Tensor src_idx_tensor(ov::element::i32, {kv_src_indices_.size()});
     auto* src_ptr = src_idx_tensor.data<int32_t>();
     std::copy(kv_src_indices_.begin(), kv_src_indices_.end(), src_ptr);
     infer_request.set_tensor("src_idx", src_idx_tensor);
 
-    ov::Shape dst_idx_shape{1, kv_num_heads, kv_dst_indices_.size(), kv_head_size};
+    const size_t reorder_batch = dst_shape[0] > 0 ? dst_shape[0] : runtime_batch;
+    if (dst_shape[0] > 1 && dst_shape[0] != runtime_batch) {
+      CleanReorderKVCacheStatus();
+      return ort_api.CreateStatus(
+          ORT_INVALID_ARGUMENT,
+          std::format("KV cache reorder 'dst_idx' batch dimension ({}) mismatches runtime KV state batch ({})",
+                      dst_shape[0], runtime_batch)
+              .c_str());
+    }
+    ov::Shape dst_idx_shape{reorder_batch, kv_num_heads, kv_dst_indices_.size(), kv_head_size};
     ov::Tensor dst_idx_tensor(ov::element::i32, dst_idx_shape);
     auto* dst_ptr = dst_idx_tensor.data<int32_t>();
     const size_t stride = kv_head_size;
-    for (size_t head = 0; head < kv_num_heads; ++head) {
-      for (size_t i = 0; i < kv_dst_indices_.size(); ++i) {
-        std::fill_n(dst_ptr + (head * kv_dst_indices_.size() + i) * stride, stride, kv_dst_indices_[i]);
+    for (size_t batch = 0; batch < reorder_batch; ++batch) {
+      for (size_t head = 0; head < kv_num_heads; ++head) {
+        const size_t head_offset = (batch * kv_num_heads + head) * kv_dst_indices_.size() * stride;
+        for (size_t i = 0; i < kv_dst_indices_.size(); ++i) {
+          std::fill_n(dst_ptr + head_offset + i * stride, stride, kv_dst_indices_[i]);
+        }
       }
     }
     infer_request.set_tensor("dst_idx", dst_idx_tensor);
   } else {
-    FillTensor(infer_request, "src_idx", ov::element::i32, {0}, 0);
-    FillTensor(infer_request, "dst_idx", ov::element::i32, {1, kv_num_heads, 0, kv_head_size}, 0);
+    // Reuse pre-allocated empty tensors across normal decodes when shape already matches.
+    auto src_tensor = infer_request.get_tensor("src_idx");
+    if (src_tensor.get_shape() != ov::Shape{0}) {
+      FillTensor(infer_request, "src_idx", ov::element::i32, {0}, 0);
+    }
+    const ov::Shape empty_dst_shape{dst_batch, kv_num_heads, 0, kv_head_size};
+    if (dst_shape != empty_dst_shape) {
+      FillTensor(infer_request, "dst_idx", ov::element::i32, empty_dst_shape, 0);
+    }
   }
 
   return nullptr;
@@ -691,7 +716,7 @@ OrtStatus* OvComputeInfoStateful::KVCacheRewind(const size_t& index) {
       return ort_api.CreateStatus(ORT_NOT_IMPLEMENTED,
                                   ("KVCache eviction via reorder inference is not yet implemented which is required to rewind KVCache with index > 0 when KVCache reorder optimization is enabled. Requested index: " + std::to_string(index)).c_str());
     }
-    OVEP_RETURN_IF_ERROR(CleanReorderKVCacheStatus());
+    CleanReorderKVCacheStatus();
   }
 
   if (prefill_use_full_chat_history_) {
@@ -764,14 +789,13 @@ OrtStatus* OvComputeInfoStateful::KVCacheRewind(const size_t& index) {
   return nullptr;
 }
 
-OrtStatus* OvComputeInfoStateful::CleanReorderKVCacheStatus() {
+void OvComputeInfoStateful::CleanReorderKVCacheStatus() {
   if (!kvcache_reorder_enabled_) {
-    return nullptr;
+    return;
   }
 
   kv_src_indices_.clear();
   kv_dst_indices_.clear();
-  return nullptr;
 }
 
 OrtStatus* OvComputeInfoStateful::SetReorderKVCacheStatus(const std::vector<int32_t>& src_indices,

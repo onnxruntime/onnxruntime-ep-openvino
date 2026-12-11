@@ -287,12 +287,7 @@ const char* OpenVINOEpPlugin::GetCompiledModelCompatibilityInfo(const OrtGraph* 
 
 // Checks that a node and all nodes within its subgraphs (If/Loop/Scan) are supported.
 static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOEpProviderOptions& options) {
-  // The hint only adds support; it must not veto GQA once the supported-op list enables it.
-  const bool gqa_opt_in = options.hint_enable_gqa_ &&
-                          node.GetOperatorType() == std::string_view{"GroupQueryAttention"} &&
-                          node.GetDomain() == std::string_view{"com.microsoft"} &&
-                          OpenVINOVersion::GetBuiltVersion() >= OpenVINOVersion(2026, 3);
-  if (!SupportedOps::Get().IsOpSupported(node) && !gqa_opt_in) {
+  if (!SupportedOps::Get().IsOpSupported(node, options.hint_enable_gqa_)) {
     return false;
   }
 

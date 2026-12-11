@@ -129,7 +129,9 @@ inside control-flow subgraphs.
 
 GQA is currently unsupported by default. This option only enables support;
 `false`, `0`, or omission cannot disable support provided by the operator list or
-`ORT_OPENVINO_ACCEPT_OPS`.
+`ORT_OPENVINO_ACCEPT_OPS`. In non-production builds, adding
+`com.microsoft:GroupQueryAttention` to `ORT_OPENVINO_REJECT_OPS` overrides both
+the hint and the accept list. Production builds ignore these environment overrides.
 
 ## License
 

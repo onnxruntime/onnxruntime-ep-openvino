@@ -80,6 +80,10 @@ target_compile_definitions(
     OVEP_OV_VERSION_MAJOR=${OpenVINO_VERSION_MAJOR}
     OVEP_OV_VERSION_MINOR=${OpenVINO_VERSION_MINOR})
 
+if(OVEP_PLUGIN_PRODUCTION_BUILD)
+    target_compile_definitions(${TARGET_NAME} PRIVATE OVEP_PRODUCTION_BUILD)
+endif()
+
 # Needed for MSVC to correctly set the value of __cplusplus macro
 if(MSVC)
     target_compile_options(
@@ -145,3 +149,28 @@ endforeach()
 # Install step
 install(TARGETS ${TARGET_NAME} RUNTIME DESTINATION $<CONFIG>/bin)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/testdata/ DESTINATION $<CONFIG>/bin/testdata PATTERN "*.gitattributes" EXCLUDE)
+
+# Keep the ABI test binary independent of OpenVINO; this test exercises the graph transformation directly.
+add_executable(ovep_kv_reorder_unit_tests
+    unit/ov_stateful_kv_reorder_test.cpp
+    ../common/ov_utils.cc
+    ../plugin/ov_stateful_patch_utils.cc)
+set_target_properties(ovep_kv_reorder_unit_tests PROPERTIES CXX_STANDARD 23)
+target_include_directories(ovep_kv_reorder_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../plugin
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common
+    ${CMAKE_BINARY_DIR}/common
+    ${ONNXRUNTIME_ROOT_DIR}/include)
+target_link_libraries(ovep_kv_reorder_unit_tests PRIVATE GTest::gtest_main openvino::runtime)
+if(UNIX)
+    target_link_libraries(ovep_kv_reorder_unit_tests PRIVATE Threads::Threads)
+    set_target_properties(ovep_kv_reorder_unit_tests PROPERTIES
+        INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib"
+        BUILD_WITH_INSTALL_RPATH FALSE)
+endif()
+target_compile_options(ovep_kv_reorder_unit_tests PRIVATE
+    "$<$<CXX_COMPILER_ID:MSVC>:/W4;/WX;/Zc:__cplusplus>"
+    "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Werror>")
+install(TARGETS ovep_kv_reorder_unit_tests RUNTIME DESTINATION $<CONFIG>/bin)
+add_test(NAME ovep_kv_reorder_unit_tests
+    COMMAND "${CMAKE_INSTALL_PREFIX}/$<CONFIG>/bin/ovep_kv_reorder_unit_tests${CMAKE_EXECUTABLE_SUFFIX}")

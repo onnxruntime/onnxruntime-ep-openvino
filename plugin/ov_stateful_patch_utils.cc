@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <format>
 #include <limits>
 
 #include "ov_utils.h"
@@ -102,13 +103,21 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
   std::shared_ptr<ov::opset13::Parameter> dst_idx;
 
   if (should_add_kvcache_reorder) {
-    src_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, ov::PartialShape({update_shape[2]}));
+    // Reorder index length is independent of cache capacity (0 on normal decode, N on reorder).
+    src_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, ov::PartialShape({ov::Dimension::dynamic()}));
     src_idx->set_friendly_name("src_idx");
     src_idx->output(0).get_tensor().add_names({"src_idx"});
     ov_model->add_parameters({src_idx});
     not_kv_inputs.push_back(src_idx->get_friendly_name());
 
-    dst_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, update_shape);
+    // When batch is dynamic, keep dst_idx batch=1 and broadcast to the runtime state's batch
+    // so empty-state step 0 (batch=0) and multi-batch runs both satisfy ScatterElementsUpdate.
+    const ov::PartialShape dst_param_shape{
+        update_shape[0].is_dynamic() ? ov::Dimension(1) : update_shape[0],
+        update_shape[1],
+        ov::Dimension::dynamic(),
+        update_shape[3]};
+    dst_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, dst_param_shape);
     dst_idx->set_friendly_name("dst_idx");
     dst_idx->output(0).get_tensor().add_names({"dst_idx"});
     ov_model->add_parameters({dst_idx});
@@ -133,8 +142,16 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
                                                 src_idx,
                                                 ov::opset13::Constant::create(ov::element::i64, {}, {2}));
 
+      ov::Output<ov::Node> effective_dst_idx = dst_idx->output(0);
+      if (update_shape[0].is_dynamic()) {
+        auto target_shape = std::make_shared<ov::opset13::ShapeOf>(updatekv_gather_op, ov::element::i64);
+        effective_dst_idx = std::make_shared<ov::opset13::Broadcast>(
+                                effective_dst_idx, target_shape, ov::op::BroadcastType::NUMPY)
+                                ->output(0);
+      }
+
       auto updatekv_op = std::make_shared<ov::opset12::ScatterElementsUpdate>(parameter_output_port,
-                                                                              dst_idx,
+                                                                              effective_dst_idx,
                                                                               updatekv_gather_op,
                                                                               ov::opset13::Constant::create(ov::element::i64, {}, {2}));
       output_node = updatekv_op;
@@ -152,6 +169,75 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
 
   // Validate the modified model
   ov_model->validate_nodes_and_infer_types();
+}
+
+std::optional<std::string> ValidateKVCacheReorderStates(ov::InferRequest& infer_request,
+                                                        size_t kv_num_heads,
+                                                        size_t kv_head_size,
+                                                        const std::vector<int32_t>& src_indices,
+                                                        const std::vector<int32_t>& dst_indices,
+                                                        size_t& out_batch_size) {
+  if (src_indices.size() != dst_indices.size()) {
+    return std::format("KV cache reorder source and destination index counts must match ({} vs {})",
+                       src_indices.size(), dst_indices.size());
+  }
+
+  for (size_t i = 0; i < src_indices.size(); ++i) {
+    if (src_indices[i] < 0 || dst_indices[i] < 0) {
+      return std::format("KV cache reorder indices must be non-negative (src={}, dst={})",
+                         src_indices[i], dst_indices[i]);
+    }
+  }
+
+  // Only inspect runtime KV states on a real reorder (non-empty indices) so normal decode stays zero-copy.
+  auto states = infer_request.query_state();
+  if (states.empty()) {
+    return "KV cache reorder requires at least one initialized KV state";
+  }
+
+  std::optional<size_t> expected_batch;
+  std::optional<size_t> expected_seq_len;
+  for (auto& state : states) {
+    const auto state_shape = state.get_state().get_shape();
+    if (state_shape.size() != 4) {
+      return std::format("KV cache reorder expected rank-4 KV state '{}', got rank {}",
+                         state.get_name(), state_shape.size());
+    }
+    if (state_shape[1] != kv_num_heads || state_shape[3] != kv_head_size) {
+      return std::format("KV cache reorder state '{}' shape [{}, {}, {}, {}] mismatches expected [*, {}, *, {}]",
+                         state.get_name(), state_shape[0], state_shape[1], state_shape[2], state_shape[3],
+                         kv_num_heads, kv_head_size);
+    }
+    if (state_shape[0] == 0) {
+      return std::format("KV cache reorder state '{}' has empty batch dimension", state.get_name());
+    }
+
+    if (!expected_batch.has_value()) {
+      expected_batch = state_shape[0];
+      expected_seq_len = state_shape[2];
+    } else {
+      if (state_shape[0] != *expected_batch) {
+        return std::format("KV cache reorder requires matching batch size across KV states ({} vs {} for '{}')",
+                           *expected_batch, state_shape[0], state.get_name());
+      }
+      if (state_shape[2] != *expected_seq_len) {
+        return std::format(
+            "KV cache reorder requires matching runtime sequence length across KV states ({} vs {} for '{}')",
+            *expected_seq_len, state_shape[2], state.get_name());
+      }
+    }
+  }
+
+  const size_t seq_len = *expected_seq_len;
+  for (size_t i = 0; i < src_indices.size(); ++i) {
+    if (static_cast<size_t>(src_indices[i]) >= seq_len || static_cast<size_t>(dst_indices[i]) >= seq_len) {
+      return std::format("KV cache reorder index out of bounds for runtime sequence length {} (src={}, dst={})",
+                         seq_len, src_indices[i], dst_indices[i]);
+    }
+  }
+
+  out_batch_size = *expected_batch;
+  return std::nullopt;
 }
 
 // Parse tensor names into components for pattern matching
@@ -322,11 +408,44 @@ void PatchStatefulDecoder(std::shared_ptr<ov::Model> model, const bool should_ad
 
   std::map<std::string, std::string> input_output_map = MatchKVTensors(key_value_input_names, parsed_key_value_input, key_value_output_names, parsed_key_value_output);
 
+  // FuseCacheReorder builds a single rank-4 dst_idx from key_value_input_names[0] and applies it to every
+  // cache input; disable it for non-rank-4, dynamic head/head_dim, or mismatched shapes/symbols.
+  // When both seq-dim symbols are absent (e.g., stripped by ONNX FE / OVEP delegate), allow reorder
+  // and validate runtime state shapes and indices only when an actual reorder is requested.
+  bool can_add_kvcache_reorder = should_add_kvcache_reorder;
+  if (can_add_kvcache_reorder) {
+    const auto& first_shape = model->input(key_value_input_names[0]).get_partial_shape();
+    if (!first_shape.rank().is_static() || first_shape.rank().get_length() != 4 ||
+        !first_shape[1].is_static() || !first_shape[3].is_static()) {
+      can_add_kvcache_reorder = false;
+    } else {
+      for (size_t i = 1; i < key_value_input_names.size(); ++i) {
+        const auto& shape = model->input(key_value_input_names[i]).get_partial_shape();
+        if (shape != first_shape) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+        if (first_shape[0].is_dynamic() &&
+            (first_shape[0].has_symbol() != shape[0].has_symbol() ||
+             (first_shape[0].has_symbol() && first_shape[0].get_symbol() != shape[0].get_symbol()))) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+        if (first_shape[2].is_dynamic() &&
+            (first_shape[2].has_symbol() != shape[2].has_symbol() ||
+             (first_shape[2].has_symbol() && first_shape[2].get_symbol() != shape[2].get_symbol()))) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+      }
+    }
+  }
+
   // By default, batch is the 0 - th but chatglm uses 1 - st dimension as batch
   // TODO(ryan): Deduce from a model via ordinal reshape(? ) and topology
   // batch_dim = 1 if config.model_type == "chatglm" and not hasattr(config, "rope_ratio") else 0
   auto batch_dim = 0;
-  FuseCacheReorder(model, not_kv_inputs, key_value_input_names, batch_dim, should_add_kvcache_reorder);
+  FuseCacheReorder(model, not_kv_inputs, key_value_input_names, batch_dim, can_add_kvcache_reorder);
   MakeStateful(model, input_output_map);
 }
 

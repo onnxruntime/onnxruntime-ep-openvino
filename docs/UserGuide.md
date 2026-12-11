@@ -142,6 +142,7 @@ Provider options are the key/value pairs passed to `AppendExecutionProvider_V2` 
 |--------|-------|---------|-------------|
 | `load_config` | JSON string, or path to a `.json` file | `{}` |  Enables fine-grained control over OpenVINO inference behavior by loading properties from a JSON String. This is the preferred method for configuring advanced OpenVINO features, offering: Direct access to OpenVINO runtime properties, Device-specific configuration. |
 | `enable_causallm` | `true` / `false` / `1` / `0` | `false` | Use the stateful (KV-cache) execution path for causal LM models — required for ORT GenAI LLM pipelines. |
+| `hint_enable_gqa` | `true` / `false` / `1` / `0` | `false` | Opt in to `com.microsoft::GroupQueryAttention` support (see [README.md](../README.md#provider-options)). |
 | `reshape_input` | `name[dim,dim,...]`, comma-separated | unset | Reshape graph inputs at load time. Ranges are allowed: `input_1[1..5,2,3..4],data[1,2,3]`. Useful to provide ranged dynamic dimensions on NPU. |
 | `dump_subgraphs` | directory path | unset | Dump each subgraph handed to OpenVINO as an IR `.xml`/`.bin` pair (post-transformation) into this directory, which is created if missing. Debug aid; a non-empty value enables it. |
 
