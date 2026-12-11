@@ -190,71 +190,76 @@ struct gpu_perf_query_t {
   }
 
   ///////////////////////////////////////////////////////////////////////
-  bool run() {
+  void run() {
     PDH_STATUS status = PdhCollectQueryData(query_);
-    return (status == ERROR_SUCCESS);
+    if (status != ERROR_SUCCESS) {
+      OVEP_TESTS_THROW("Failed to collect PDH query data (status: %d)", status);
+    }
   }
 };
 
 ///////////////////////////////////////////////////////////////////////
 struct gpu_mem_snapshot_t {
   double shared_mem_usage_ = 0.0;
+  double dedicated_mem_usage_ = 0.0;
 
   gpu_mem_snapshot_t() = default;
-  gpu_mem_snapshot_t(double shared_mem_usage) : shared_mem_usage_(shared_mem_usage) {}
+  gpu_mem_snapshot_t(double shared_mem_usage, double dedicated_mem_usage)
+      : shared_mem_usage_(shared_mem_usage), dedicated_mem_usage_(dedicated_mem_usage) {}
+
+  double total_mem_usage() const { return shared_mem_usage_ + dedicated_mem_usage_; }
 
   gpu_mem_snapshot_t operator-(const gpu_mem_snapshot_t& other) const {
     gpu_mem_snapshot_t delta;
     delta.shared_mem_usage_ = shared_mem_usage_ - other.shared_mem_usage_;
+    delta.dedicated_mem_usage_ = dedicated_mem_usage_ - other.dedicated_mem_usage_;
     return delta;
   }
 
   friend std::ostream& operator<<(std::ostream& os, const gpu_mem_snapshot_t& snapshot) {
     os << "GPU Memory Snapshot:\n"
-       << "  Shared:  " << std::fixed << std::setprecision(2) << snapshot.shared_mem_usage_ << " MB\n";
+       << "  Shared:    " << std::fixed << std::setprecision(2) << snapshot.shared_mem_usage_ << " MB\n"
+       << "  Dedicated: " << snapshot.dedicated_mem_usage_ << " MB\n"
+       << "  Total:     " << snapshot.total_mem_usage() << " MB\n";
     return os;
   }
 };
 
 ///////////////////////////////////////////////////////////////////////
 struct gpu_mem_counter_t {
-  const LUID& luid_;
   gpu_mem_snapshot_t start_;
   std::unique_ptr<gpu_perf_query_t> query_;
   HCOUNTER gpu_shared_mem_usage_counter_{};
+  HCOUNTER gpu_dedicated_mem_usage_counter_{};
 
   ///////////////////////////////////////////////////////////////////////
-  gpu_mem_counter_t(const LUID& luid) : luid_(luid) {
-    std::stringstream gpu_shared_mem_usage_counter_stream;
-    gpu_shared_mem_usage_counter_stream << "\\GPU Process Memory(pid_" << std::to_string(GetCurrentProcessId())
-                                        << "_luid_" << memory_utils::to_string(luid_) << "_phys_0)\\Shared Usage";
-
-    query_ = std::make_unique<gpu_perf_query_t>();  // Throws if PDH query fails
-    query_->add_counter(
-        gpu_shared_mem_usage_counter_stream.str(),
-        gpu_shared_mem_usage_counter_);  // Throws if counter fails
+  gpu_mem_counter_t(const LUID& luid) {
+    const auto counter_path = "\\GPU Process Memory(pid_" + std::to_string(GetCurrentProcessId()) + "_luid_" +
+                              memory_utils::to_string(luid) + "_phys_0)\\";
+    query_ = std::make_unique<gpu_perf_query_t>();
+    query_->add_counter(counter_path + "Shared Usage", gpu_shared_mem_usage_counter_);
+    query_->add_counter(counter_path + "Dedicated Usage", gpu_dedicated_mem_usage_counter_);
   }
 
   ///////////////////////////////////////////////////////////////////////
-  gpu_mem_snapshot_t snapshot() const { return gpu_mem_snapshot_t(get_gpu_shared_mem_usage()); }
+  gpu_mem_snapshot_t snapshot() const {
+    query_->run();
+    return {get_formatted_counter_value(gpu_shared_mem_usage_counter_),
+            get_formatted_counter_value(gpu_dedicated_mem_usage_counter_)};
+  }
   void start() { start_ = snapshot(); }
   gpu_mem_snapshot_t delta_from_start() const { return snapshot() - start_; }
 
  private:
   ///////////////////////////////////////////////////////////////////////
-  double get_gpu_shared_mem_usage() const {
-    if (!query_->run()) {
-      return 0.0;
-    }
-
-    return memory_utils::byte_to_mb(static_cast<size_t>(get_formatted_counter_value(gpu_shared_mem_usage_counter_)));
-  }
-
-  ///////////////////////////////////////////////////////////////////////
   double get_formatted_counter_value(HCOUNTER counter) const {
     PDH_FMT_COUNTERVALUE counter_value{};
     PDH_STATUS status = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &counter_value);
-    return (status == ERROR_SUCCESS) ? counter_value.doubleValue : 0.0;
+    if (status != ERROR_SUCCESS ||
+        (counter_value.CStatus != PDH_CSTATUS_VALID_DATA && counter_value.CStatus != PDH_CSTATUS_NEW_DATA)) {
+      OVEP_TESTS_THROW("Failed to read PDH memory counter (status: %d, data status: %d)", status, counter_value.CStatus);
+    }
+    return counter_value.doubleValue / (1024.0 * 1024.0);
   }
 };
 #endif  // _WIN32

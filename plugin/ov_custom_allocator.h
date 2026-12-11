@@ -7,7 +7,9 @@
 #include <unordered_map>
 #include <mutex>
 #include <string_view>
+#include <optional>
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/remote_context.hpp"
 
 #include "ov_utils.h"
 #include "ov_device.h"
@@ -44,9 +46,9 @@ class OVRTAllocator : public OvBaseAllocator {
   const OrtMemoryInfo* Info() const override;
 
  private:
-  ov::Core& core_;
   std::optional<ov::RemoteContext> remote_ctx_;  // Only for NPU/GPU
-  std::unordered_map<void*, ov::Tensor*> allocated_;
+  bool device_memory_{false};
+  std::unordered_map<void*, ov::Tensor> allocated_;
   const OrtMemoryInfo* memory_info_;
   std::mutex mutex_;
 };

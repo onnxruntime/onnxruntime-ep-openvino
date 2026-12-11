@@ -59,16 +59,52 @@ struct device_wrapper {
       for (const auto& [ep_name, devices] : ep_device_map) {
         for (const auto& device : devices) {
           if (ep_name == expected_ep_name &&
-              device_set.count(device.EpMetadata().GetValue("ov_device")) == 1) {
+              std::any_of(device_set.begin(), device_set.end(), [&](const std::string& requested_device) {
+                return ovep_tests::matches_openvino_device_target(device, requested_device);
+              })) {
             ep_device_.emplace_back(device);
           }
         }
       }
 
       if (ep_device_.empty()) {
-        OVEP_TESTS_LOG_WARN << " No EP device enumerated to be appended to session!";
+        OVEP_TESTS_LOG_WARN << " No EP device enumerated that matches the requested device: " << name_;
       }
     }
+  }
+
+  ///////////////////////////////////////////////////////////////////////////
+  std::string provider_config_device_name() const {
+    if (name_ == "iGPU" || name_ == "dGPU") {
+      return ep_device_.at(0).EpMetadata().GetValue("ov_device");
+    }
+    return name_;
+  }
+
+  ///////////////////////////////////////////////////////////////////////////
+  // Borrows the first selected EP device's memory info; absent memory types return null.
+  Ort::ConstMemoryInfo get_memory_info(OrtDeviceMemoryType memory_type) const {
+    if (ep_device_.empty()) {
+      return Ort::ConstMemoryInfo{nullptr};
+    }
+    return ep_device_.front().GetMemoryInfo(memory_type);
+  }
+
+  ///////////////////////////////////////////////////////////////////////////
+  // Direct targets may select multiple devices through hardware aliases such as GPU.
+  bool is_device(std::string_view target) const {
+    return !name_.contains(':') && !ort_selection_policy_.has_value() && !ep_device_.empty() &&
+           std::all_of(ep_device_.begin(), ep_device_.end(), [&](const Ort::ConstEpDevice& device) {
+             return ovep_tests::matches_openvino_device_target(device, target);
+           });
+  }
+
+  ///////////////////////////////////////////////////////////////////////////
+  // Matches any enumerated candidate, including those selected under AUTO or MULTI.
+  bool has_device(std::string_view target) const {
+    return std::any_of(ep_device_.begin(), ep_device_.end(), [&](const Ort::ConstEpDevice& device) {
+      return ovep_tests::matches_openvino_device_target(device, target);
+    });
   }
 
   ///////////////////////////////////////////////////////////////////////////

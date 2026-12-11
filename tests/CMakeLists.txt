@@ -37,11 +37,11 @@ target_include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/onnxruntime
     ${CMAKE_CURRENT_SOURCE_DIR}/include/onnxruntime-abi
     ${CMAKE_CURRENT_SOURCE_DIR}/../plugin
-    ${ONNXRUNTIME_ROOT_DIR}/include/onnxruntime)
+    ${ONNXRUNTIME_INCLUDE_DIR})
 
 target_link_directories(
     ${TARGET_NAME} PRIVATE
-    ${ONNXRUNTIME_ROOT_DIR}/lib)
+    ${ONNXRUNTIME_LIB_DIR})
 
 target_link_libraries(
     ${TARGET_NAME}
@@ -67,7 +67,7 @@ endif()
 
 if(UNIX)
     find_package(Threads REQUIRED)
-    target_link_libraries(${TARGET_NAME} Threads::Threads)
+    target_link_libraries(${TARGET_NAME} Threads::Threads ${CMAKE_DL_LIBS})
     set_target_properties(${TARGET_NAME} PROPERTIES
         INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib"
         BUILD_WITH_INSTALL_RPATH FALSE)

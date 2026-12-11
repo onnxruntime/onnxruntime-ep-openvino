@@ -37,37 +37,9 @@ Vendored/adapted code keeps its upstream license header layered above the Intel 
 
 ---
 
-## Build Prerequisites and Setup
+## Build
 
-| Requirement | Detail |
-|-------------|--------|
-| Compiler | MSVC (VS 2022) on Windows; GCC/Clang on Linux |
-| CMake | 3.28+ |
-| OpenVINO | 2026.3+ — run `setupvars.bat` / `setupvars.sh` before configuring |
-| ONNX Runtime | 1.30.0+ — set `ONNXRUNTIME_ROOT_DIR` to the installed package root |
-| git-lfs | Required for test model data in `tests/testdata/` |
-
-```bash
-# Windows
-path/to/openvino/setupvars.bat
-set ONNXRUNTIME_ROOT_DIR=path/to/onnxruntime
-
-cmake --preset windows-x64
-cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
-
-# Linux
-source path/to/openvino/setupvars.sh
-export ONNXRUNTIME_ROOT_DIR=path/to/onnxruntime
-
-cmake --preset linux-x64-release
-cmake --build --preset linux-x64-release --parallel
-```
-
-Built artifacts land in `bin/<config>/bin/`. The test binary `ovep_tests.exe` is placed there alongside the plugin DLLs.
-
-Optional CMake flags:
-- `-DOVEP_PLUGIN_BUILD_PYTHON_WHEEL=ON` — build the Python wheel
-- `-DOVEP_PLUGIN_USE_MSVC_STATIC_RUNTIME=OFF` — link against dynamic CRT
+Prerequisites, build commands, optional CMake flags and output layout are in [README.md → Building from source](README.md#building-from-source).
 
 ---
 
@@ -190,20 +162,7 @@ Implementation is in `plugin/ov_ep_context.h` and `plugin/ov_bin_manager.*`.
 
 ## Testing
 
-Run from the `bin/<config>/bin/` directory after building:
-
-```bash
-# Run all tests
-./ovep_tests.exe
-
-# Filter to ABI tests on CPU
-./ovep_tests.exe --gtest_filter=*abi*CPU*
-
-# Enable verbose ORT logging (output is very large — pipe to a file, do not read directly into context)
-OVEP_TESTS_ORT_LOG_LEVEL=VERBOSE ./ovep_tests.exe > test.log 2>&1
-```
-
-See `tests/AGENTS.md` for test authoring guidelines.
+See `tests/AGENTS.md` for running the tests, test environment variables and test authoring guidelines.
 
 ---
 

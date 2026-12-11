@@ -12,10 +12,6 @@ using namespace ovep_tests;
 using namespace ovep_tests::onnxruntime_abi;
 
 ///////////////////////////////////////////////////////////////////////
-using device_t = ortAbiTestFixture::device_wrapper_t;
-using graph_t = ortAbiTestFixture::graph_wrapper_t;
-using pipeline_t = ortAbiTestFixture::pipeline_wrapper_t;
-
 struct ep_ctx_scenarios : public ortAbiSingleDeviceTestFixture {
   void SetUp() override {
     EmptyWorkingSet(GetCurrentProcess());
@@ -24,11 +20,9 @@ struct ep_ctx_scenarios : public ortAbiSingleDeviceTestFixture {
 
   void RunTest(bool share_ep_contexts) {
     const auto& ov_device_name = GetParam();
-    device_t device(ov_device_name);
+    const auto& model_info = model_library_t::GetModel("gemm_external");
 
     fs::create_directories(temp_dir_);
-    fs::path test_data = "testdata";
-    fs::path orig_model_path = test_data / "gemm_external.onnx";
     fs::path ep_context = temp_dir_ / "ep_context.onnx";
 
     auto find_bin_file = [](const fs::path& model_path) {
@@ -44,57 +38,64 @@ struct ep_ctx_scenarios : public ortAbiSingleDeviceTestFixture {
 
     // generate ep context
     {
-      auto network = network_t::create(orig_model_path);
-      network.ort_session_config_[kOrtSessionOptionEpContextEnable] = "1";
-      network.ort_session_config_[kOrtSessionOptionEpContextEmbedMode] = "0";
-      network.ort_session_config_[kOrtSessionOptionEpContextFilePath] = ep_context.string();
+      session_options_wrapper_t options{device_wrapper_t(ov_device_name)};
+      // Isolate file-mapping commit from ORT's per-session worker pools.
+      options.SetIntraOpNumThreads(1);
+      options.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+      options.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "0");
+      options.AddConfigEntry(kOrtSessionOptionEpContextFilePath, path_to_utf8(ep_context).c_str());
       if (share_ep_contexts) {
-        network.ort_session_config_[kOrtSessionOptionShareEpContexts] = "1";
+        options.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
       }
 
-      graph_t graph(device, network);
+      auto session = model_info.create_session(std::move(options));
       fs::copy_file(
-          test_data / "gemm_external.bin",
-          temp_dir_ / "gemm_external.bin",
+          model_info.external_data_path_,
+          temp_dir_ / model_info.external_data_path_.filename(),
           fs::copy_options::overwrite_existing);
     }
 
-    std::map<std::string, std::vector<std::byte> > input_data;
-    std::vector<std::byte> input_bytes =
-        data_utils::read_binary_file<std::byte>(test_data / "gemm_external.in");
-    input_data.try_emplace("input", input_bytes);
-    std::map<std::string, std::vector<std::byte> > output_data;
-    output_data.try_emplace(
-        "output",
-        std::vector<std::byte>(fs::file_size(test_data / "gemm_external.out")));
+    ASSERT_TRUE(fs::exists(ep_context));
+    const auto input_data = model_info.load_input_data();
+    const auto expected_output = model_info.load_expected_output_data();
+    io_byte_data_t output_data;
+    for (const auto& [name, expected] : expected_output) {
+      output_data.try_emplace(name, std::vector<std::byte>(expected.size()));
+    }
+
+    auto cached_model_info = model_info;
+    cached_model_info.model_path_ = ep_context;
+    session_options_wrapper_t options{device_wrapper_t(ov_device_name)};
+    options.SetIntraOpNumThreads(1);
+    if (share_ep_contexts) {
+      options.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+    }
 
     cpu_mem_counter_t mem_counter;
     mem_counter.start();
 
-    auto network = network_t::create(ep_context);  // Load to ensure file is created
-    if (share_ep_contexts) {
-      network.ort_session_config_[kOrtSessionOptionShareEpContexts] = "1";
-    }
-    graph_t graph(device, network);
-    pipeline_t pipeline(device, graph);
-    pipeline.run(input_data, output_data);
+    auto session = cached_model_info.create_session(std::move(options));
+    session->run(input_data, output_data);
 
     auto load_mem_usage = mem_counter.delta_from_start();
     OVEP_TESTS_LOG_INFO << "Delta " << load_mem_usage;
+    model_info.validate_outputs(output_data, expected_output);
 
     const bool verify_virtual_memory = ov_device_name == "NPU";
     if (share_ep_contexts) {
-      auto weights_size = memory_utils::byte_to_mb(fs::file_size(find_bin_file(orig_model_path)));
+      auto weights_size = memory_utils::byte_to_mb(fs::file_size(model_info.external_data_path_));
 
       // for GPU the weight file is unmapped, so the resident mem share will be lower...
-      if (ov_device_name != "GPU") {
+      if (!is_gpu_device_target(ov_device_name)) {
         EXPECT_GE(load_mem_usage.resident_shared_memory_, weights_size);
       }
       if (verify_virtual_memory) {
         EXPECT_LT(load_mem_usage.virtual_memory_, weights_size);
       }
     } else {
-      auto bin_size = memory_utils::byte_to_mb(fs::file_size(find_bin_file(ep_context)));
+      const auto bin_path = find_bin_file(ep_context);
+      ASSERT_FALSE(bin_path.empty());
+      auto bin_size = memory_utils::byte_to_mb(fs::file_size(bin_path));
       EXPECT_GE(load_mem_usage.resident_shared_memory_, bin_size);
       if (verify_virtual_memory) {
         EXPECT_LT(load_mem_usage.virtual_memory_, bin_size);

@@ -4,6 +4,12 @@
 
 #include "transformations/ov_weights_as_input.h"
 
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
 #include "ov_utils.h"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/op/ops.hpp"
@@ -14,7 +20,93 @@
 namespace onnxruntime {
 namespace openvino_ep_plugin {
 
-using ov_const_set_t = std::set<std::shared_ptr<ov::op::v0::Constant>, std::owner_less<std::shared_ptr<ov::op::v0::Constant>>>;
+static bool IsMatMulNBits(Ort::ConstNode node) {
+  return node.GetDomain() == "com.microsoft" && node.GetOperatorType() == "MatMulNBits";
+}
+
+static std::optional<int64_t> GetInt64Attr(Ort::ConstNode node, const char* name) {
+  Ort::ConstOpAttr attr{nullptr};
+  auto status = node.GetAttributeByName(name, attr);
+  if (!status.IsOK() || attr == nullptr || attr.GetType() != ORT_OP_ATTR_INT) {
+    return std::nullopt;
+  }
+  int64_t val = 0;
+  Ort::ThrowOnError(attr.GetValue(val));
+  return val;
+}
+
+// Mirrors the FE's b_is_reordered (src/frontends/onnx/frontend/src/op/com.microsoft/matmulnbits.cpp).
+// Scale/zero-point promotion is gated on this: oneDNN wants them group-major ([num_group][N]), but
+// the standard ONNX layout is [N][num_group], forcing a reorder every iteration if promoted. This is
+// an ONNX-attribute-only policy decision - deliberately independent of how the frontend actually
+// decomposes the model, since the Constant->Parameter swap below always takes its shape from the
+// real converted node, not from this inference.
+static bool IsReorderedBLayout(Ort::ConstNode node, const std::vector<Ort::ConstValueInfo>& inputs) {
+  const auto k = GetInt64Attr(node, "K");
+  const auto n = GetInt64Attr(node, "N");
+  const auto block_size = GetInt64Attr(node, "block_size");
+  if (!k || !n || !block_size || *k <= 0 || *n <= 0 || *block_size <= 0) {
+    return false;
+  }
+
+  constexpr size_t kBInput = 1;
+  if (inputs.size() <= kBInput || inputs[kBInput] == nullptr) {
+    return false;
+  }
+  const auto b_shape = inputs[kBInput].TypeInfo().GetTensorTypeAndShapeInfo().GetShape();
+  const int64_t n_blocks_per_col = (*k + *block_size - 1) / *block_size;
+  return b_shape.size() == 3 && b_shape[0] == n_blocks_per_col && b_shape[1] == *n && n_blocks_per_col != *n;
+}
+
+static std::unordered_map<std::string, bool> FindMatMulNBitsQuantizationInputs(Ort::ConstGraph graph) {
+  constexpr size_t kScalesInput = 2;
+  constexpr size_t kZeroPointsInput = 3;
+  std::unordered_map<std::string, bool> inputs_to_promote;
+  const auto nodes = graph.GetNodes();
+  for (const auto& node : nodes) {
+    if (!IsMatMulNBits(node)) continue;
+    const auto inputs = node.GetInputs();
+    if (!IsReorderedBLayout(node, inputs)) continue;
+    for (size_t i = kScalesInput; i < std::min(inputs.size(), kZeroPointsInput + 1); ++i) {
+      if (inputs[i] != nullptr && inputs[i].IsConstantInitializer()) {
+        inputs_to_promote.try_emplace(inputs[i].GetName(), true);
+      }
+    }
+  }
+  if (inputs_to_promote.empty()) {
+    return inputs_to_promote;
+  }
+
+  // Replacement affects every consumer. Keep an initializer constant if any consumer uses it outside
+  // the MatMulNBits scale/zero-point positions, including a standard-layout MatMulNBits node.
+  for (const auto& node : nodes) {
+    const auto inputs = node.GetInputs();
+    const bool is_reordered_matmulnbits = IsMatMulNBits(node) && IsReorderedBLayout(node, inputs);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (inputs[i] == nullptr) continue;
+      const auto it = inputs_to_promote.find(inputs[i].GetName());
+      if (it != inputs_to_promote.end() && it->second &&
+          !((i == kScalesInput || i == kZeroPointsInput) && is_reordered_matmulnbits)) {
+        it->second = false;
+      }
+    }
+    // Subgraphs can capture outer-scope initializers; conservatively retain constants
+    // when the consumer's role is not visible in this graph.
+    for (const auto& input : node.GetImplicitInputs()) {
+      if (input == nullptr) continue;
+      if (const auto it = inputs_to_promote.find(input.GetName()); it != inputs_to_promote.end()) {
+        it->second = false;
+      }
+    }
+  }
+  for (const auto& output : graph.GetOutputs()) {
+    if (output == nullptr) continue;
+    if (const auto it = inputs_to_promote.find(output.GetName()); it != inputs_to_promote.end()) {
+      it->second = false;
+    }
+  }
+  return inputs_to_promote;
+}
 
 static std::unordered_set<std::shared_ptr<ov::op::v0::Constant>> FindDequantScaleZPConstants(std::shared_ptr<ov::Model>& model) {
   // Match a dequantize subgraph and capture the scale/zero-point source Constants directly. The
@@ -59,18 +151,28 @@ static std::unordered_set<std::shared_ptr<ov::op::v0::Constant>> FindDequantScal
   return dequant_scale_zp_consts;
 }
 
-std::shared_ptr<ov::Model> ConvertConstantsToInputs(std::shared_ptr<ov::Model> model, SharedContext& shared_context) {
-  // Zero points and scales of dequantize operations will not be converted to inputs
+std::shared_ptr<ov::Model> ConvertConstantsToInputs(std::shared_ptr<ov::Model> model, SharedContext& shared_context,
+                                                    Ort::ConstGraph graph) {
+  // The frontend decomposes MatMulNBits, so identify its quantization inputs in ONNX,
+  // not by the generic dequantization pattern shared with other operators.
+  std::unordered_map<std::string, bool> matmulnbits_inputs;
+  if (graph != nullptr) {
+    matmulnbits_inputs = FindMatMulNBitsQuantizationInputs(graph);
+  }
   auto dequant_scale_zp_consts = FindDequantScaleZPConstants(model);
 
   // Convert each constant to a parameter that are NOT dequantization parameters
   std::vector<std::shared_ptr<ov::op::v0::Parameter>> new_parameters;
   for (auto&& node : model->get_ordered_ops()) {
     auto constant = std::dynamic_pointer_cast<ov::op::v0::Constant>(node);
-    // Only convert constants that are known shared weights.
+    // Sharing groups identify weights by name, regardless of this model's storage mode.
     if (!constant || !shared_context.IsSharedWeight(constant->get_friendly_name())) continue;
-    // Only convert constant if it's not a dequantization scale or zero_point
-    if (dequant_scale_zp_consts.contains(constant)) continue;
+    const auto quant_input = matmulnbits_inputs.find(constant->get_friendly_name());
+    if (quant_input != matmulnbits_inputs.end()) {
+      if (!quant_input->second) continue;
+    } else if (dequant_scale_zp_consts.contains(constant)) {
+      continue;
+    }
 
     // Create parameter with same shape and type as constant
     auto parameter = std::make_shared<ov::op::v0::Parameter>(
@@ -97,9 +199,10 @@ std::shared_ptr<ov::Model> ConvertConstantsToInputs(std::shared_ptr<ov::Model> m
   return new_model;
 }
 
-OrtStatus* weights_as_inputs::TransformSharedWeightsToInputs(std::shared_ptr<ov::Model>& model, SharedContext& shared_context) {
+OrtStatus* weights_as_inputs::TransformSharedWeightsToInputs(std::shared_ptr<ov::Model>& model, SharedContext& shared_context,
+                                                             Ort::ConstGraph graph) {
   try {
-    model = ConvertConstantsToInputs(model, shared_context);
+    model = ConvertConstantsToInputs(model, shared_context, graph);
     return nullptr;  // Success
   } catch (const std::exception& e) {
     return Ort::Status(OVEP_ERROR_STR("Failed to transform model weights: ", e.what()).c_str(),

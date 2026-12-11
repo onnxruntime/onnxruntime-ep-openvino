@@ -14,6 +14,7 @@ This directory contains the core EP implementation. Also read the root `AGENTS.m
 | `ov_compute_stateful.*` | `OvComputeInfoStateful` — extends `OvComputeInfo` for LLM/CausalLM models with persistent KV cache state |
 | `ov_bin_manager.*` | `BinManager` — serializes and deserializes compiled OpenVINO blobs for EPContext |
 | `ov_ep_context.h` | `EpContextNode` — parses EPContext ONNX nodes (attributes, embedded/external blob paths) |
+| `ov_onnx_dump.*` | Serializes an `OrtGraph` subgraph to a single `.onnx` via ORT's `OrtGraphToProto` (needs ORT API 24+ at runtime), omitted when `OVEP_PLUGIN_PRODUCTION_BUILD` is ON |
 | `ov_shared_context.*` | `SharedContextManager` — caches compiled models across sessions keyed by device + model hash |
 | `ov_supported_ops.cc` | ONNX operator whitelist used by `GetCapability` |
 | `ov_plugin_utils.*` | Configuration parsing, provider option handling, device string utilities |

@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <filesystem>
 #include <optional>
@@ -107,6 +108,8 @@ class SharedContext : public std::enable_shared_from_this<SharedContext> {
     virtual ~WeightsFile() = default;
     explicit WeightsFile(const std::filesystem::path& filename);
     ov::Tensor GetOrCreateCpuMappedTensor() const;
+    // Other owning tensors keep the map alive; a later access can map the file again.
+    void ReleaseCpuMapping();
     // Returns a zero-copy device-mapped tensor viewing one weight, or nullopt when the weight cannot
     // be mapped (dGPU, or a CPU_VA weight that is not cacheline-aligned) so the caller copies it.
     std::optional<ov::Tensor> TryCreateDeviceTensor(std::optional<ov::RemoteContext>& remote_context,
@@ -163,6 +166,10 @@ class WeightFileManager : public WeakSingleton<WeightFileManager> {
     }
     return it->second;
   }
+
+  // Call after the copies finish. Other owning tensors retain their mappings.
+  void ClearCachedCpuMappings(const std::filesystem::path& model_dir,
+                              const std::unordered_set<std::filesystem::path>& locations);
 
  private:
   mutable std::mutex mutex_;

@@ -111,6 +111,53 @@ OrtStatus* OvComputeInfo::AddWeightlessImportConfigs(const OvComputeInitParams& 
   return nullptr;
 }
 
+void OvComputeInfo::InitializeDeviceMemory(const OvComputeInitParams& params) {
+  remote_context_.reset();
+  if (params.enable_device_memory) {
+    remote_context_ = compiled_model_.get_context();
+  }
+}
+
+std::optional<ov::RemoteContext> OvComputeInfo::GetTensorRemoteContext(const OrtValue* value) const {
+  // ORT places tensors on a compatible device before Compute; only host/device classification is needed here.
+  if (!IsDeviceMemory(value)) {
+    return std::nullopt;
+  }
+  OVEP_ENFORCE(remote_context_, "No OpenVINO remote context is available for a device tensor binding");
+  return remote_context_;
+}
+
+OrtStatus* OvComputeInfo::CopyTensorToOrt(const std::string& output_name,
+                                          const ov::Tensor& ov_tensor,
+                                          Ort::UnownedValue& ort_tensor) const {
+  if (ov_tensor.get_element_type() == ov::element::string) {
+    OVEP_RETURN_IF(ov_tensor.get_size() != ort_tensor.GetTensorTypeAndShapeInfo().GetElementCount(),
+                   ort_api,
+                   std::format("Output tensor size mismatch for {}", output_name).c_str());
+
+    const auto* ov_strings = ov_tensor.data<std::string>();
+    for (size_t i = 0; i < ov_tensor.get_size(); ++i) {
+      ort_tensor.FillStringTensorElement(ov_strings[i].c_str(), i);
+    }
+    return nullptr;
+  }
+
+  OVEP_RETURN_IF(ov_tensor.get_byte_size() != ort_tensor.GetTensorSizeInBytes(),
+                 ort_api,
+                 std::format("Output tensor size mismatch for {}", output_name).c_str());
+
+  if (ov_tensor.get_byte_size() == 0) {
+    return nullptr;
+  }
+
+  auto output_view = CreateTensorView(ov_tensor.get_element_type(),
+                                      ov_tensor.get_shape(),
+                                      ort_tensor.GetTensorMutableRawData(),
+                                      GetTensorRemoteContext(ort_tensor));
+  ov_tensor.copy_to(output_view);
+  return nullptr;
+}
+
 OrtStatus* OvComputeInfo::ImportNativeEpContext(const OvComputeInitParams& params, EpContextNode&& ep_context_node) {
   OVEP_TRACE(logger_);
 
@@ -189,6 +236,7 @@ OrtStatus* OvComputeInfo::Init(OvComputeInitParams&& params, EpContextNode&& ep_
       return Ort::Status("Unsupported EpContextType", ORT_INVALID_ARGUMENT).release();
   }
 
+  InitializeDeviceMemory(params);
   InitFooter(io_mapping, std::move(params.transformations), params.ov_device, params.shared_context);
   return nullptr;
 }
@@ -217,6 +265,7 @@ OrtStatus* OvComputeInfo::InitCommon(OvComputeInitParams&& params, T&& model) {
     compiled_model_ = ov_core_.compile_model(ov_model, params.ov_device, params.configs);
   }
 
+  InitializeDeviceMemory(params);
   InitFooter(io_mapping, std::move(params.transformations), params.ov_device, params.shared_context);
   return nullptr;
 }
@@ -284,8 +333,7 @@ OrtStatus* OvComputeInfo::TryInitPreallocatedOutputBindings(OrtKernelContext* ke
     auto shape = tensor_info.GetShape();
     bindings.push_back(UserOutputBinding{&output_info,
                                          user_outputs[i],
-                                         shape,
-                                         ov::Tensor(output_info.type, ParameterShape(shape), value.GetTensorMutableRawData())});
+                                         std::move(shape)});
   }
 
   if (bindings.size() != network_outputs.size()) {
@@ -345,16 +393,19 @@ OrtStatus* OvComputeInfo::Compute(void* /*compute_state*/,
       infer_request->SetTensor(input_info.name,
                                input_info.type,
                                input_shape,
-                               const_cast<void*>(tensor.GetTensorRawData()));
+                               const_cast<void*>(tensor.GetTensorRawData()),
+                               GetTensorRemoteContext(tensor));
     }
 
     // Optionally: Bind outputs if there's user provided output buffers.
     if (use_prealloc_bindings) {
       for (const auto& binding : user_output_bindings) {
+        Ort::UnownedValue output{binding.ort_value};
         infer_request->SetTensor(binding.output_info->name,
                                  binding.output_info->type,
-                                 binding.tensor.get_shape(),
-                                 const_cast<void*>(binding.tensor.data()));
+                                 ParameterShape(binding.ort_shape),
+                                 output.GetTensorMutableRawData(),
+                                 GetTensorRemoteContext(output));
       }
     }
 
@@ -374,31 +425,7 @@ OrtStatus* OvComputeInfo::Compute(void* /*compute_state*/,
       if (use_prealloc_bindings) {
         continue;  // We don't need to copy, but we still want to call context.GetOutput to get ORT to validate the output shape.
       }
-
-      if (ov_tensor.get_element_type() == ov::element::string) {
-        OVEP_RETURN_IF(ov_tensor.get_size() != ort_tensor.GetTensorTypeAndShapeInfo().GetElementCount(),
-                       ort_api,
-                       std::format("Output tensor size mismatch for {}", output_info.name).c_str());
-
-        const auto* ov_strings = ov_tensor.data<std::string>();
-        for (size_t i = 0; i < ov_tensor.get_size(); ++i) {
-          ort_tensor.FillStringTensorElement(ov_strings[i].c_str(), i);
-        }
-      } else {
-        OVEP_RETURN_IF(ov_tensor.get_byte_size() != ort_tensor.GetTensorSizeInBytes(),
-                       ort_api,
-                       std::format("Output tensor size mismatch for {}", output_info.name).c_str());
-
-        // Zero-element output: data() may be null, and memcpy with a null pointer is UB even at
-        // size 0. Nothing to copy, so skip.
-        if (ov_tensor.get_byte_size() == 0) {
-          continue;
-        }
-
-        std::memcpy(ort_tensor.GetTensorMutableRawData(),
-                    ov_tensor.data(),
-                    ov_tensor.get_byte_size());
-      }
+      OVEP_RETURN_IF_ERROR(CopyTensorToOrt(output_info.name, ov_tensor, ort_tensor));
     }
   } else {
     // Static shape inference.
@@ -418,8 +445,9 @@ OrtStatus* OvComputeInfo::Compute(void* /*compute_state*/,
       // of over-reading the allocation.
       infer_request->SetTensor(input_info.name,
                                input_info.type,
-                               ParameterShape(ort_shape),
-                               const_cast<void*>(input_tensor.GetTensorRawData()));
+                               ParameterShape{ort_shape},
+                               const_cast<void*>(input_tensor.GetTensorRawData()),
+                               GetTensorRemoteContext(input_tensor));
     }
 
     // Bind outputs
@@ -428,7 +456,8 @@ OrtStatus* OvComputeInfo::Compute(void* /*compute_state*/,
       infer_request->SetTensor(output_info.name,
                                output_info.type,
                                output_info.shape,
-                               output_tensor.GetTensorMutableRawData());
+                               output_tensor.GetTensorMutableRawData(),
+                               GetTensorRemoteContext(output_tensor));
     }
 
     // Run Inference

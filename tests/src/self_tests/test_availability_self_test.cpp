@@ -2,9 +2,23 @@
 //
 // SPDX-License-Identifier: MIT
 
-#include "env.h"
+#include "test_availability.h"
 
 using ovep_tests::scoped_environment_var;
+
+///////////////////////////////////////////////////////////////////////
+TEST(TestAvailability, gpu_device_targets_match_by_device_type) {
+  using ovep_tests::matches_openvino_device_target;
+
+  EXPECT_TRUE(matches_openvino_device_target("GPU", "GPU", "integrated"));
+  EXPECT_TRUE(matches_openvino_device_target("GPU", "GPU.0", "discrete"));
+  EXPECT_TRUE(matches_openvino_device_target("iGPU", "GPU.0", "integrated"));
+  EXPECT_TRUE(matches_openvino_device_target("dGPU", "GPU.1", "discrete"));
+  EXPECT_FALSE(matches_openvino_device_target("iGPU", "GPU.1", "discrete"));
+  EXPECT_FALSE(matches_openvino_device_target("dGPU", "GPU", "integrated"));
+  EXPECT_FALSE(matches_openvino_device_target("GPU", "CPU", "integrated"));
+  EXPECT_TRUE(matches_openvino_device_target("NPU", "NPU"));
+}
 
 ///////////////////////////////////////////////////////////////////////
 TEST(TestAvailability, skip_unavailable_requires_exact_one) {

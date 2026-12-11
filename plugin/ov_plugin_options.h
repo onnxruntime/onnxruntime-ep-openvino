@@ -26,6 +26,9 @@ struct EpContextSessionConfig {
   bool share_{false};
   bool stop_{false};
   std::filesystem::path path_{};
+  // When set, ORT reports this folder as the model path, hiding the EPContext model folder unless path_ is set.
+  // Only use this for error and warning messages, not in EP logic: resolving external initializers is ORT's job.
+  std::filesystem::path external_initializers_dir_{};
   bool weightless_{false};
   std::filesystem::path source_model_path_{};
   std::span<const uint8_t> source_model_buffer_{};

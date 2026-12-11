@@ -31,7 +31,11 @@ else()
   endif()
 endif()
 
-find_package(OpenVINO 2026.4 REQUIRED COMPONENTS Runtime ONNX)
+find_package(OpenVINO REQUIRED COMPONENTS Runtime ONNX)
+if(OpenVINO_VERSION VERSION_LESS "2026.4")
+  message(FATAL_ERROR
+    "OpenVINO 2026.4 or higher is required; found ${OpenVINO_VERSION}")
+endif()
 message(STATUS "Found OpenVINO: ${OpenVINO_VERSION}")
 
 # ---------------------------------------------------------------------------

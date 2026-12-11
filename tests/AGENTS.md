@@ -4,7 +4,7 @@ Test-specific guidance for the OpenVINO EP test suite. Project-wide rules are in
 
 ## Running Tests
 
-Run from `bin/<config>/bin/`, where the test binary and plugin DLLs are installed:
+Run from the installed runtime directory (see [Output](../README.md#output)), where the test binary and plugin libraries are installed:
 
 ```bash
 # Full suite
@@ -15,6 +15,9 @@ OVEP_TESTS_SKIP_UNAVAILABLE=1 ./ovep_tests.exe
 
 # Focused debugging
 ./ovep_tests.exe --gtest_filter=*ort_abi_ep_context*
+
+# Verbose ORT logging (output is very large — redirect to a file, do not read it directly into context)
+OVEP_TESTS_ORT_LOG_LEVEL=VERBOSE ./ovep_tests.exe > test.log 2>&1
 ```
 
 Filters are for focused debugging only. Do not use them to hide GPU, NPU, cross-device, or cross-EP cases.
@@ -36,7 +39,8 @@ The default availability behavior is intentionally strict so missing or inapplic
 
 - New ABI tests should use `ortAbiTestFixture` from `include/fixtures/ortAbiTestFixture.h`.
 - Tests parameterized only by one physical device should inherit `ortAbiSingleDeviceTestFixture`. Use
-  `ortAbiSingleDeviceTestFixture::all_devices()` for the standard CPU/GPU/NPU matrix; keep special, tuple, and
+  `ortAbiSingleDeviceTestFixture::all_devices()` for the standard CPU/GPU/iGPU/dGPU/NPU matrix. `GPU` matches any
+  GPU, while `iGPU` and `dGPU` select devices by OpenVINO's `DEVICE_TYPE` metadata; keep special, tuple, and
   meta-device parameterizations explicit.
 - `ortAbiTestFixture::SetUp` always requires CPU and checks devices returned by
   `additional_required_devices()`. Physical and meta-device names such as `AUTO:GPU` are resolved to their
@@ -47,13 +51,29 @@ The default availability behavior is intentionally strict so missing or inapplic
   enumerated device that cannot perform the operation under test is unavailable.
 - Report unavailable or inapplicable resources with `FAIL()` by default; use `GTEST_SKIP()` only when
   `OVEP_TESTS_SKIP_UNAVAILABLE` is exactly `1`. Do not add unconditional skips for platform requirements.
-- Keep CPU/GPU/NPU, cross-device, and cross-EP cases parameterized and collected.
+- Keep CPU/GPU/iGPU/dGPU/NPU, cross-device, and cross-EP cases parameterized and collected.
 
 ### Version Gating
 
 - Use `OVEP_SKIP_IF_OV_BELOW(major, minor)` for OpenVINO version requirements.
 - Use `OVEP_SKIP_IF_ORT_API_BELOW(version)` for ORT API requirements.
 - Tests for version helpers and skip macros belong in `src/self_tests/`.
+
+### Experimental API Compatibility
+
+- Register EP libraries through `ovep_tests::register_ep_library`. The shared helper initializes the plugin with a
+  forwarding ORT API shim and releases its temporary library reference once ORT registers it. Legacy EPs register directly.
+  Interception works whether the plugin unloads between tests or remains resident; fixtures do not manage priming.
+- Default plugin filenames resolve beside the test executable. Explicit `OVEP_TESTS_ORT_EP_LIBRARY_PATH` overrides
+  resolve against the current directory when relative. Priming and ORT registration use the same absolute path.
+- Add scenarios for unavailable experimental APIs using `ortAbiWithoutExperimentalApisTestFixture`. Its
+  process-wide policy rejects every experimental lookup, including worker-thread queries, through fixture teardown.
+- Assert the feature's expected fallback or error; a rejected lookup is not itself a test failure.
+- Destroy sessions and experimental objects before fixture teardown. Do not change the policy while they are alive;
+  cleanup may require another experimental lookup.
+- Features that cache resolved experimental function pointers need coverage of their first lookup under rejection.
+  Changing the policy cannot revoke pointers obtained earlier.
+- Run the dedicated suite with `--gtest_filter=*ort_abi_without_experimental_apis*`.
 
 ### Test Data and Output
 

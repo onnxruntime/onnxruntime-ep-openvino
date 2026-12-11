@@ -26,7 +26,9 @@ TEST_P(ort_abi_enumerate_ov_device, run) {
     EXPECT_GT(ep_metadata.GetKeyValuePairs().size(), 0);
 
     if (ep_metadata.GetKeyValuePairs().size() > 0) {
-      EXPECT_EQ(ep_metadata.GetValue("ov_device"), ov_device_name);
+      for (const auto& ep_device : ep_devices) {
+        EXPECT_TRUE(ovep_tests::matches_openvino_device_target(ep_device, ov_device_name));
+      }
 
       // Only do the driver version check on Plugin EP
       if (loaded_ep_ == ep_type_t::abi && ov_device_name == "NPU") {

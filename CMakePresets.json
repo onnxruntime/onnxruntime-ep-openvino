@@ -18,9 +18,7 @@
             "cacheVariables": {
                 "CMAKE_GENERATOR_PLATFORM": "x64",
                 "CMAKE_INSTALL_PREFIX": "${sourceDir}/bin/windows",
-                "CMAKE_CONFIGURATION_TYPES": "Release;RelWithDebInfo;Debug",
-                "CMAKE_C_COMPILER": "$env{VCToolsInstallDir}/bin/Hostx64/x64/cl.exe",
-                "CMAKE_CXX_COMPILER": "$env{VCToolsInstallDir}/bin/Hostx64/x64/cl.exe"
+                "CMAKE_CONFIGURATION_TYPES": "Release;RelWithDebInfo;Debug"
             }
         },
         {

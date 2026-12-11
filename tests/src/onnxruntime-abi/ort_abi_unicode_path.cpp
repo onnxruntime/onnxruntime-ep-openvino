@@ -64,7 +64,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_unicode_path,
     ort_abi_unicode_epctx,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off)),
     [](const testing::TestParamInfo<ort_abi_unicode_epctx::ParamType>& info) {
       return std::get<0>(info.param) + "_embed_" + to_string(std::get<1>(info.param));

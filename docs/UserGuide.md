@@ -3,25 +3,26 @@
  SPDX-License-Identifier: MIT
 -->
 
-# OpenVINO™ Plugin EP Quick Start
+# OpenVINO™ Plugin EP User Guide
 
 The Intel® OpenVINO™ Execution Provider (EP) plugin is a single shared library that implements
 ONNX Runtime's plugin EP API (`OrtEp` / `OrtEpFactory`). Any ONNX Runtime **1.23.0+** application can
 load it at runtime — no custom ONNX Runtime build required — to run inference on Intel CPUs, GPUs
 and NPUs.
 
-This is a quick start. For deeper detail see the
+This guide covers installing, building and using the plugin. For deeper detail see the
 [OpenVINO documentation](https://docs.openvino.ai/) and the
 [ONNX Runtime EP docs](https://onnxruntime.ai/docs/execution-providers/).
 
 - [Install](#install)
-- [Build instructions](#build-instructions)
+- [Build from source](#build-from-source)
 - [Running](#running)
   - [C++ API](#c-api)
   - [Python API](#python-api)
 - [Provider options](#provider-options)
 - [Device support](#device-support)
 - [Device memory allocator](#device-memory-allocator)
+- [Importing external memory](#importing-external-memory)
 - [Operator support](#operator-support)
 - [EP context model and EP context bin](#ep-context-model-and-ep-context-bin)
 - [Performance test](#performance-test)
@@ -47,65 +48,10 @@ NuGet packages are available in [Intel.ML.OnnxRuntime.EP.OpenVINO](https://www.n
 
 ---
 
-## Build instructions
+## Build from source
 
-### Build requirements
-
-| Requirement | Detail |
-|-------------|--------|
-| OpenVINO | 2026.4+ — archive/installer package **or** `pip install openvino` |
-| ONNX Runtime | 1.30.0+ — set `ONNXRUNTIME_ROOT_DIR` to the installed archive package root |
-| Compiler | Microsoft Visual Studio 2022 (Windows) or GCC/Clang (Linux) |
-| CMake | 3.28+ |
-| git-lfs | Required for the test models in `tests/testdata/` |
-| Python | 3.10+ (needed for the OpenVINO wheel and for building a Python wheel) |
-
-### Build
-
-```bash
-# Option 1 — OpenVINO archive/installer
-/path/to/openvino/setupvars.bat         # Windows
-source /path/to/openvino/setupvars.sh   # Linux
-
-# Option 2 — OpenVINO Python wheel (no setupvars required)
-pip install openvino
-
-# Windows
-set ONNXRUNTIME_ROOT_DIR=/path/to/onnxruntime
-cmake --preset windows-x64
-cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
-
-# Linux
-export ONNXRUNTIME_ROOT_DIR=/path/to/onnxruntime
-cmake --preset linux-x64-release
-cmake --build --preset linux-x64-release --parallel
-```
-
-Useful optional flags: `-DOVEP_PLUGIN_BUILD_PYTHON_WHEEL=ON` (build the Python wheel),
-`-DOVEP_PLUGIN_USE_MSVC_STATIC_RUNTIME=OFF` (link the dynamic CRT).
-
-### Output
-
-Artifacts land in `bin/windows/<config>/bin/` (Windows) or `bin/linux/<config>/lib/` (Linux),
-together with the OpenVINO/TBB runtime libraries:
-
-| Platform | Plugin library |
-|----------|----------------|
-| Windows | `onnxruntime_providers_openvino_plugin.dll` |
-| Linux | `libonnxruntime_providers_openvino_plugin.so` |
-
-With `OVEP_PLUGIN_BUILD_PYTHON_WHEEL=ON` the wheel is written to
-`bin/<platform>/<config>/python/dist/onnxruntime_ep_openvino-*.whl`.
-
-### Run the tests (optional)
-
-```bash
-# Windows
-ctest --test-dir build/windows -C RelWithDebInfo --parallel 4 --output-on-failure
-
-# Linux
-ctest --test-dir build/linux-x64-release --parallel 4 --output-on-failure
-```
+To build the plugin yourself, follow [Building from source](../README.md#building-from-source) in the README:
+requirements, build commands, output layout and running the tests.
 
 ---
 
@@ -129,12 +75,14 @@ env.RegisterExecutionProviderLibrary(
     ORT_TSTR("onnxruntime_providers_openvino_plugin.dll"));  // .so on Linux
 
 // 2. Pick an OpenVINO device. Each OrtEpDevice carries an "ov_device" metadata
-//    entry with the OpenVINO device name: "CPU", "GPU", "GPU.1", "NPU", ...
+//    entry with the OpenVINO device name: "CPU", "NPU", and "GPU" on a single-GPU
+//    system or "GPU.0", "GPU.1", ... when there are several (see Device support).
 std::vector<Ort::ConstEpDevice> selected;
 for (const auto& device : env.GetEpDevices()) {
   if (std::string_view(device.EpName()) == "OpenVINOExecutionProvider") {
     const char* ov_device = device.EpMetadata().GetValue("ov_device");
-    if (ov_device && std::string_view(ov_device) == "GPU") {
+    const std::string_view name = ov_device ? ov_device : "";
+    if (name == "GPU" || name.substr(0, 4) == "GPU.") {  // first GPU found
       selected.push_back(device);
       break;
     }
@@ -162,7 +110,7 @@ import onnxruntime_ep_openvino as openvino_ep
 # 1. Register the plugin library.
 ort.register_execution_provider_library("openvino_ep", openvino_ep.get_library_path())
 
-# 2. Pick an OpenVINO device ("CPU", "GPU", "NPU", ...).
+# 2. Pick an OpenVINO device ("CPU", "NPU", "GPU" or "GPU.0", "GPU.1", ... — see Device support).
 ep_name = openvino_ep.get_ep_name()          # "OpenVINOExecutionProvider"
 devices = [d for d in ort.get_ep_devices()
            if d.ep_name == ep_name and d.ep_metadata.get("ov_device") == "NPU"]
@@ -197,7 +145,7 @@ Provider options are the key/value pairs passed to `AppendExecutionProvider_V2` 
 | `reshape_input` | `name[dim,dim,...]`, comma-separated | unset | Reshape graph inputs at load time. Ranges are allowed: `input_1[1..5,2,3..4],data[1,2,3]`. Useful to provide ranged dynamic dimensions on NPU. |
 | `dump_subgraphs` | directory path | unset | Dump each subgraph handed to OpenVINO as an IR `.xml`/`.bin` pair (post-transformation) into this directory, which is created if missing. Debug aid; a non-empty value enables it. |
 
-See [Query Device Properties — Configuration](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/query-device-properties.html)
+See [Query Device Properties — Configuration](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/query-device-properties.html)
 for the full property list.
 
 > **Migrating from the legacy (non-plugin) OpenVINO EP:** `device_type`, `device_id` and
@@ -215,9 +163,9 @@ entry holds the OpenVINO device name you match on.
 
 | `ov_device` | Hardware | Notes | OpenVINO docs |
 |-------------|----------|-------|---------------|
-| `CPU` | Intel® Core/Xeon CPUs | Always available | [CPU device](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device.html) |
-| `GPU`, `GPU.1`, … | Intel integrated and discrete GPUs (Arc™, Iris® Xe) | Requires the Intel graphics driver; `GPU` is the first device | [GPU device](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.html) |
-| `NPU` | Intel® AI Boost NPU (Core™ Ultra) | Requires the NPU driver; static shapes preferred — see `reshape_input` | [NPU device](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html) |
+| `CPU` | Intel® Core/Xeon CPUs | Always available | [CPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device.html) |
+| `GPU`, or `GPU.0`, `GPU.1`, … | Intel integrated and discrete GPUs (Arc™, Iris® Xe) | Requires the Intel graphics driver. With one GPU the name is `GPU`; with several, each GPU is numbered (`GPU.0`, `GPU.1`, …) and there is no plain `GPU` entry, so match on the `GPU` prefix or on a specific index | [GPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.html) |
+| `NPU` | Intel® AI Boost NPU (Core™ Ultra) | Requires the NPU driver; static shapes preferred — see `reshape_input` | [NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html) |
 
 **AUTO** — OpenVINO's automatic device selection is exposed as a separate EP name,
 `OpenVINOExecutionProvider.AUTO`. Select one or more devices reported by that EP name and pass
@@ -226,12 +174,12 @@ them together; OpenVINO picks and switches between them (for example `AUTO:GPU,C
 ```python
 auto_devices = [d for d in ort.get_ep_devices()
                 if d.ep_name == "OpenVINOExecutionProvider.AUTO"
-                and d.ep_metadata.get("ov_device") in ("GPU", "CPU")]
+                and d.ep_metadata.get("ov_device", "").split(".")[0] in ("GPU", "CPU")]
 sess_options.add_provider_for_devices(auto_devices, {})
 ```
 
-See [Automatic Device Selection](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/auto-device-selection.html)
-and [Inference Devices and Modes](https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes.html).
+See [Automatic Device Selection](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/auto-device-selection.html)
+and [Inference Devices and Modes](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes.html).
 
 > AUTO is not supported together with EP context models — compile for a specific device instead.
 
@@ -239,18 +187,34 @@ and [Inference Devices and Modes](https://docs.openvino.ai/2025/openvino-workflo
 
 ## Device memory allocator
 
-Every OpenVINO EP device exposes its own host-accessible allocator (`OpenVINO_shared_CPU`,
-`OpenVINO_shared_GPU`, `OpenVINO_shared_NPU`). Allocating inputs from it avoids a staging copy per
-inference: worth doing for large, high-dimensional inputs (image/video tensors, long sequences),
-negligible for small ones.
+> Requires ONNX Runtime 1.27+. On earlier releases the shared allocator returns CPU memory, not
+> device memory, so the allocators below don't behave as described.
 
-Take the memory info off the `OrtEpDevice` you already selected and get the allocator for it — the
-same code works for CPU, GPU and NPU:
+`OrtDeviceMemoryType` ranks `DEFAULT` > `HOST_ACCESSIBLE` > CPU on performance. `DEFAULT` is not
+host/CPU accessible — use `HOST_ACCESSIBLE` when the application touches the data.
 
-`OrtDeviceMemoryType` ranks `DEFAULT` > `HOST_ACCESSIBLE` > CPU on performance. `DEFAULT` is not host/CPU accessible — use `HOST_ACCESSIBLE` when the application touches the data.
+Each `OrtEpDevice` exposes the allocators below. Get the memory info with
+`ep_device.GetMemoryInfo(type)`; it returns null for a type the device doesn't expose.
+
+| `ov_device` | `HOST_ACCESSIBLE` | `DEFAULT` (device-only) |
+|-------------|-------------------|-------------------------|
+| `CPU` | Yes | — |
+| `GPU` (integrated) | Yes | — |
+| `GPU` (discrete) | Yes | Yes |
+| `NPU` | Yes | — |
+
+- **`HOST_ACCESSIBLE`**: the CPU can read and write it, so you fill inputs in place. It avoids a
+  staging copy per inference. Use it on CPU, integrated GPU and NPU.
+- **`DEFAULT`**: discrete GPU memory. It pays off when data stays on the GPU across runs.
+
+The gain is largest for big inputs (image/video tensors, long sequences) and negligible for small
+ones. The application only sees `OrtMemoryInfo` and `Ort::Value`, so the code doesn't change with
+the GPU runtime OpenVINO uses underneath.
+
+**Host-accessible memory** works the same on every device:
 
 ```cpp
-// ep_device is the OrtEpDevice picked in Running — any ov_device.
+// ep_device is the OrtEpDevice picked in Running.
 Ort::ConstMemoryInfo mem_info = ep_device.GetMemoryInfo(OrtDeviceMemoryType_HOST_ACCESSIBLE);
 Ort::UnownedAllocator alloc = env.GetSharedAllocator(mem_info);
 
@@ -265,6 +229,77 @@ binding.BindOutput("output", mem_info);
 session.Run(Ort::RunOptions{}, binding);
 ```
 
+**Device memory** (discrete GPU): IoBinding copies a host input to the GPU during `Run()`; binding the
+output to `DEFAULT` memory keeps it on the GPU, for example to feed the next run. See ONNX Runtime's
+[I/O Binding](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html) for the copy rules.
+
+```cpp
+Ort::ConstMemoryInfo dev_info = ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+if (dev_info == nullptr) return;  // not a discrete GPU: use the host-accessible path above
+
+Ort::IoBinding binding(session);
+binding.BindInput("input", host_input);  // CPU tensor: ORT copies it to the GPU during Run()
+binding.BindOutput("output", dev_info);  // output stays in GPU memory
+session.Run(Ort::RunOptions{}, binding);
+```
+
+To manage device tensors yourself with `Ort::Env::CopyTensor` (host->device copy, bind, run,
+device->host copy), see the `shared_allocator_copy_tensors` test in
+[`tests/src/onnxruntime-abi/ort_abi_device_allocator.cpp`](../tests/src/onnxruntime-abi/ort_abi_device_allocator.cpp).
+`onnxruntime_perf_test` also allocates its inputs and outputs from the device allocator; see
+[Performance test](#performance-test).
+
+---
+
+## Importing external memory
+
+On Windows, the NPU can run inference directly on memory the application already owns, with no
+copy: a D3D12 heap shared with another component, or a page-aligned CPU buffer. Use ONNX Runtime's
+interop API (`Ort::GetInteropApi()`, ONNX Runtime 1.24+). On Windows, other devices return a null
+importer; on Linux, creating an importer fails with `ORT_NOT_IMPLEMENTED`.
+
+| Handle type | `native_handle` | Notes |
+|-------------|-----------------|-------|
+| `ORT_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP` | NT shared handle of the heap | NPU drivers older than 1004720 have known issues with NT handles |
+| `ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION` | CPU address | Must be 4096-byte aligned |
+
+```cpp
+const OrtInteropApi& interop = Ort::GetInteropApi();
+OrtExternalResourceImporter* raw_importer = nullptr;
+Ort::ThrowOnError(interop.CreateExternalResourceImporterForDevice(ep_device, &raw_importer));
+if (raw_importer == nullptr) return;  // not an NPU: import isn't supported
+// unique_ptr releases the importer and memory handle on every path, including exceptions.
+std::unique_ptr<OrtExternalResourceImporter, decltype(interop.ReleaseExternalResourceImporter)> importer{
+    raw_importer, interop.ReleaseExternalResourceImporter};
+
+OrtExternalMemoryDescriptor mem_desc{};
+mem_desc.version = ORT_API_VERSION;
+mem_desc.handle_type = ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION;
+mem_desc.native_handle = buffer;  // 4096-byte aligned, e.g. _aligned_malloc(data_size, 4096)
+mem_desc.size_bytes = data_size;
+OrtExternalMemoryHandle* raw_mem = nullptr;
+Ort::ThrowOnError(interop.ImportMemory(importer.get(), &mem_desc, &raw_mem));
+std::unique_ptr<OrtExternalMemoryHandle, decltype(interop.ReleaseExternalMemoryHandle)> mem{
+    raw_mem, interop.ReleaseExternalMemoryHandle};
+
+OrtExternalTensorDescriptor tensor_desc{};
+tensor_desc.version = ORT_API_VERSION;
+tensor_desc.element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+tensor_desc.shape = shape.data();
+tensor_desc.rank = shape.size();
+OrtValue* value = nullptr;
+Ort::ThrowOnError(interop.CreateTensorFromMemory(importer.get(), mem.get(), &tensor_desc, &value));
+Ort::Value input{value};  // a view over buffer: data written there is used by the next Run
+
+// ... bind input (and an imported output tensor) and run the session ...
+// Destruction runs in reverse order: the tensor, then the memory handle, then the importer.
+```
+
+For complete examples, see
+[`tests/src/onnxruntime-abi/ort_abi_external_memory_import.cpp`](../tests/src/onnxruntime-abi/ort_abi_external_memory_import.cpp)
+(D3D12 heap) and
+[`tests/src/onnxruntime-abi/ort_abi_import_cpu_va.cpp`](../tests/src/onnxruntime-abi/ort_abi_import_cpu_va.cpp)
+(CPU buffer).
 
 ---
 
@@ -391,6 +426,12 @@ onnxruntime_perf_test.exe ^
 Use `--select_ep_devices "<index>;<index>"` with the indices printed by `--list_ep_devices` when
 `--filter_ep_devices` is ambiguous (for example two GPUs).
 
+With `--plugin_eps`, perf test allocates inputs and outputs with the selected device's allocator:
+`DEFAULT` where the device exposes it, otherwise `HOST_ACCESSIBLE`. Latency then excludes per-run
+host copies. Pass `--plugin_ep_force_cpu_allocator` to compare against CPU buffers. This needs
+ONNX Runtime 1.30.0+ ([microsoft/onnxruntime#32244](https://github.com/microsoft/onnxruntime/pull/32244),
+which is also a working reference for using device tensors).
+
 ---
 
 ## Profiling
@@ -432,6 +473,21 @@ event they belong to, with these args:
 
 Enabling profiling turns on OpenVINO's `PERF_COUNT` for the compiled model, which adds overhead —
 measure throughput with profiling off. 
+
+### Profiling an EP context model
+
+On NPU the per-layer counters are compiled into the model, so enable profiling on the session that
+generates the EP context model as well as on the session that runs it. A model generated without
+profiling fails with `Model was not compiled with profiling enabled` when it is run with profiling on.
+
+```python
+sess_options = ort.SessionOptions()
+sess_options.enable_profiling = True
+sess_options.add_session_config_entry("ep.context_enable", "1")
+sess_options.add_session_config_entry("ep.context_file_path", "model_ctx.onnx")
+sess_options.add_provider_for_devices(devices, {})
+ort.InferenceSession("model.onnx", sess_options=sess_options)  # writes model_ctx.onnx
+```
 
 ---
 

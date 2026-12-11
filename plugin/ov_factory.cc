@@ -30,13 +30,13 @@
 #include "onnxruntime/onnxruntime_env_config_keys.h"
 
 #include "ort_api_version.h"
-#include "onnxruntime/onnxruntime_experimental_cxx_api.h"
 #include "ov_bin_manager.h"
 #include "ov_common_utils.h"
 #include "ov_factory.h"
 #include "ov_data_transfer.h"
 #include "ov_external_resource_importer.h"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "weak_singleton.h"
 #include "ep_arena.h"
@@ -284,7 +284,9 @@ OrtStatus* OpenVINOEpPluginFactory::GetSupportedPhysicalDevices(const OrtHardwar
 
     // For meta devices, add the meta device type to the metadata
     if (IsMetaDeviceFactory()) {
-      ep_metadata.Add(ov_meta_device_key_, device_type_.c_str());
+      ep_metadata.Add(std::string(key_ov_meta_device).data(), device_type_.c_str());
+    } else {
+      ep_metadata.Add(kOrtEpDevice_EpMetadataKey_GqaPreferredValueLayout, ep_gqa_value_tensor_layout_preference.at(device.Type()));
     }
 
     // Add all read-only device properties to the metadata
@@ -317,7 +319,6 @@ OrtStatus* OpenVINOEpPluginFactory::GetSupportedPhysicalDevices(const OrtHardwar
       OrtMemoryInfoDeviceType mem_info_dev_type = OrtMemoryInfoDeviceType::OrtMemoryInfoDeviceType_CPU;
       int mem_info_dev_id = 0;
       std::string allocator_name{OVRTAllocator::allocator_prefix.substr(0, OVRTAllocator::allocator_prefix.size() - 1)};  // base allocator name without device suffix or separator
-
       if (!features::disable_device_specific_allocators.is_enabled()) {
         OrtVersionGate<27>([&]() {
           // In ORT v27+, we use a new memory info device type for OpenVINO devices, and assign unique IDs to each device.
@@ -341,9 +342,17 @@ OrtStatus* OpenVINOEpPluginFactory::GetSupportedPhysicalDevices(const OrtHardwar
       };
 
       OpenVINOEpPlugin::MemoryInfos memory_infos{};
-      // Only register the HOST_ACCESSIBLE memory info. We intentionally do not register a device-typed
-      // DEFAULT memory info; memory_infos.default_ stays null and the plugin's default device resolves
-      // to this host-accessible memory (see OpenVINOEpPlugin::GetDefaultMemoryDevice).
+      if (mem_info_dev_type == OrtMemoryInfoDeviceType_GPU) {
+        bool is_discrete_gpu = false;
+        try {
+          is_discrete_gpu = ov_core_->get_property(ov_device_name, ov::device::type) == ov::device::Type::DISCRETE;
+        } catch (const ov::Exception&) {
+          // A missing device-type property must not expose device memory for an unknown GPU.
+        }
+        if (is_discrete_gpu) {
+          memory_infos.default_ = add_allocator_info(OrtDeviceMemoryType_DEFAULT, OrtDeviceAllocator);
+        }
+      }
       memory_infos.cpu_input_ = memory_infos.cpu_output_ = add_allocator_info(OrtDeviceMemoryType_HOST_ACCESSIBLE, OrtDeviceAllocator);
 
       memory_infos_by_ov_device_[ov_device_name] = std::move(memory_infos);
@@ -468,20 +477,18 @@ OrtStatus* OpenVINOEpPluginFactory::CreateEp(const OrtHardwareDevice* const* dev
   // Create a new OpenVINO execution provider with this factory's device type
   auto ov_ep = std::make_unique<OpenVINOEpPlugin>(ep_name_, std::move(options), *logger, ov_device, ov_core_, onnx_fe_manager_, memory_infos);
 
-  OrtVersionGate<28>(ov_ep.get(), [&](auto ov_ep) {
-    try {
-      Ort::Experimental::EpContextConfig cfg{Ort::ConstSessionOptions{session_options}};
-      OrtWriteNamedBufferFunc write_fn = nullptr;
-      void* write_state = nullptr;
-      cfg.GetWriteFunc(write_fn, write_state);
-      OrtReadNamedBufferFunc read_fn = nullptr;
-      void* read_state = nullptr;
-      cfg.GetReadFunc(read_fn, read_state);
-      ov_ep->SetRawEpContextDataCallbacks(write_fn, write_state, read_fn, read_state);
-    } catch (const Ort::Exception& e) {
-      ORT_CXX_LOGF(ort_logger, ORT_LOGGING_LEVEL_INFO, "Could not set raw EP context data callbacks: %s", e.what());
-    }
+#if ORT_API_VERSION >= 31
+  OrtVersionGate<31>(ov_ep.get(), [&](auto ov_ep) {
+    auto cfg = std::make_shared<Ort::EpContextConfig>(Ort::ConstSessionOptions{session_options});
+    OrtWriteNamedBufferFunc write_fn = nullptr;
+    void* write_state = nullptr;
+    cfg->GetWriteFunc(write_fn, write_state);
+    OrtReadNamedBufferFunc read_fn = nullptr;
+    void* read_state = nullptr;
+    cfg->GetReadFunc(read_fn, read_state);
+    ov_ep->SetRawEpContextDataCallbacks(write_fn, write_state, read_fn, read_state, std::move(cfg));
   });
+#endif
 
   *ep = ov_ep.release();
   return nullptr;
@@ -527,7 +534,21 @@ void OpenVINOEpPluginFactory::ReleaseAllocator(OrtAllocator* allocator) noexcept
 }
 
 OrtStatus* OpenVINOEpPluginFactory::CreateDataTransfer(OrtDataTransferImpl** data_transfer) {
-  *data_transfer = new OvDataTransfer(logger_);
+  std::vector<OvDataTransfer::DeviceMemoryContext> device_memory_contexts;
+  device_memory_contexts.reserve(memory_infos_by_ov_device_.size());
+
+  for (const auto& [ov_device_name, memory_infos] : memory_infos_by_ov_device_) {
+    if (memory_infos.default_ == nullptr) {
+      continue;
+    }
+
+    OvDataTransfer::DeviceMemoryContext context{
+        .ort_device = GetMemoryDeviceIdentity(memory_infos.default_),
+        .ov_context = ov_core_->get_default_context(OvDevice{ov_device_name})};
+    device_memory_contexts.push_back(std::move(context));
+  }
+
+  *data_transfer = new OvDataTransfer(logger_, std::move(device_memory_contexts));
   return nullptr;
 }
 

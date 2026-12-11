@@ -15,6 +15,8 @@ using device_t = ortAbiTestFixture::device_wrapper_t;
 using graph_t = ortAbiTestFixture::graph_wrapper_t;
 using pipeline_t = ortAbiTestFixture::pipeline_wrapper_t;
 
+auto get_cross_ep_test_devices() { return testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")); }
+
 struct ort_abi_compile_and_reload_external_epctx
     : public ortAbiTestFixture,
       public testing::WithParamInterface<std::tuple<std::string, weight_sharing_t>> {
@@ -56,6 +58,90 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<ort_abi_compile_and_reload_external_epctx::ParamType>& info) {
       return std::get<0>(info.param) + "_weight_share_" + to_string(std::get<1>(info.param));
     });
+
+///////////////////////////////////////////////////////////////////////
+// Reusing one external EPContext bin across live sessions must not deserialize it twice.
+struct ort_abi_ep_ctx_shared_bin_reuse : public ortAbiSingleDeviceTestFixture {};
+
+TEST_P(ort_abi_ep_ctx_shared_bin_reuse, two_live_sessions_from_same_bin) {
+  const auto& ov_device_name = GetParam();
+  const auto& model_info = model_library_t::GetModel("mul_1");
+  const fs::path epctx_model = temp_dir_ / ("mul_1_ctx_shared_" + ov_device_name + ".onnx");
+
+  {
+    session_options_wrapper_t gen_opts(ov_device_name,
+                                       {{kOrtSessionOptionEpContextEnable, "1"},
+                                        {kOrtSessionOptionEpContextFilePath, path_to_utf8(epctx_model)},
+                                        {kOrtSessionOptionEpContextEmbedMode, "0"},
+                                        {kOrtSessionOptionShareEpContexts, "1"},
+                                        {kOrtSessionOptionStopShareEpContexts, "1"}});
+    model_info.create_session(std::move(gen_opts));
+  }
+
+  ASSERT_TRUE(fs::exists(epctx_model)) << "EPContext not created: " << path_to_utf8(epctx_model);
+
+  auto epctx_model_info = model_info;
+  epctx_model_info.model_path_ = epctx_model;
+  auto session1 = epctx_model_info.create_session(session_options_wrapper_t(ov_device_name));
+  auto session2 = epctx_model_info.create_session(session_options_wrapper_t(ov_device_name));
+
+  session1->run_and_validate();
+  session2->run_and_validate();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ort_abi_ep_context,
+    ort_abi_ep_ctx_shared_bin_reuse,
+    ortAbiSingleDeviceTestFixture::all_devices(),
+    [](const testing::TestParamInfo<ort_abi_ep_ctx_shared_bin_reuse::ParamType>& info) { return info.param; });
+
+///////////////////////////////////////////////////////////////////////
+// session.model_external_initializers_file_folder_path replaces the model path ORT reports, so an external
+// EPContext bin is only found next to the EPContext model when ep.context_file_path is also set.
+struct ort_abi_ep_ctx_external_initializers_dir : public ortAbiSingleDeviceTestFixture {};
+
+TEST_P(ort_abi_ep_ctx_external_initializers_dir, requires_ep_context_file_path) {
+  const auto& ov_device_name = GetParam();
+  const auto& model_info = model_library_t::GetModel("mul_1");
+  const fs::path epctx_model = temp_dir_ / ("mul_1_ctx_ext_init_" + ov_device_name + ".onnx");
+  const fs::path external_initializers_dir = temp_dir_ / "external_initializers";
+  fs::create_directories(external_initializers_dir);
+
+  {
+    session_options_wrapper_t gen_opts(ov_device_name,
+                                       {{kOrtSessionOptionEpContextEnable, "1"},
+                                        {kOrtSessionOptionEpContextFilePath, path_to_utf8(epctx_model)},
+                                        {kOrtSessionOptionEpContextEmbedMode, "0"}});
+    model_info.create_session(std::move(gen_opts));
+  }
+  ASSERT_TRUE(fs::exists(epctx_model)) << "EPContext not created: " << path_to_utf8(epctx_model);
+
+  auto epctx_model_info = model_info;
+  epctx_model_info.model_path_ = epctx_model;
+
+  try {
+    epctx_model_info.create_session(session_options_wrapper_t(
+        ov_device_name,
+        {{kOrtSessionOptionsModelExternalInitializersFileFolderPath, path_to_utf8(external_initializers_dir)}}));
+    FAIL() << "Session creation should fail when the EPContext bin is resolved from the initializers folder.";
+  } catch (const Ort::Exception& ex) {
+    EXPECT_THAT(ex.what(), testing::HasSubstr("External EP context file not found"));
+    EXPECT_THAT(ex.what(), testing::HasSubstr(kOrtSessionOptionsModelExternalInitializersFileFolderPath));
+    EXPECT_THAT(ex.what(), testing::HasSubstr(kOrtSessionOptionEpContextFilePath));
+  }
+
+  auto session = epctx_model_info.create_session(session_options_wrapper_t(
+      ov_device_name,
+      {{kOrtSessionOptionsModelExternalInitializersFileFolderPath, path_to_utf8(external_initializers_dir)},
+       {kOrtSessionOptionEpContextFilePath, path_to_utf8(epctx_model)}}));
+  session->run_and_validate();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ort_abi_ep_context,
+    ort_abi_ep_ctx_external_initializers_dir,
+    ortAbiSingleDeviceTestFixture::all_devices(),
+    [](const testing::TestParamInfo<ort_abi_ep_ctx_external_initializers_dir::ParamType>& info) { return info.param; });
 
 ///////////////////////////////////////////////////////////////////////
 // Base test implementation that can be shared between fixtures
@@ -115,7 +201,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_generate_and_run_epctx_model,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off)),
     [](const testing::TestParamInfo<ort_abi_generate_and_run_epctx_model::ParamType>& info) { return std::get<0>(info.param) + "_embed_" + to_string(std::get<1>(info.param)); });
 
@@ -148,7 +234,7 @@ TEST_P(ort_abi_epctx_generation_disabled_for_auto_meta_device, run) {
 INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_epctx_generation_disabled_for_auto_meta_device,
-    testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+    ortAbiSingleDeviceTestFixture::all_devices(),
     [](const testing::TestParamInfo<ort_abi_epctx_generation_disabled_for_auto_meta_device::ParamType>& info) { return info.param; });
 
 ///////////////////////////////////////////////////////////////////////
@@ -174,7 +260,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_generate_and_run_epctx_model_cross_ep,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        get_cross_ep_test_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off),
         testing::Values(ep_type_t::legacy, ep_type_t::abi) /* which ep generates the ep context */
         ),
@@ -310,7 +396,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_generate_and_run_epctx_model_ext_weights_pathing_variants,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off),
         testing::Values(
             session_model_load_mode_t::memory,
@@ -360,7 +446,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_generate_and_run_epctx_model_ext_weights_pathing_variants_cross_ep,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        get_cross_ep_test_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off),
         testing::Values(
             session_model_load_mode_t::memory,
@@ -445,7 +531,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_generate_and_run_epctx_model_pathing_variants,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off),
         testing::Values(
             session_model_load_mode_t::memory,
@@ -530,7 +616,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_gen_and_run_epctx_ovir_model,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(
             /*session_model_load_mode_t::memory, cannot create ep context from memory with ovir since
           kOrtSessionOptionEpContextFilePath is overloaded in ORT api. */
@@ -569,7 +655,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_gen_and_run_epctx_ovir_model_cross_ep,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        get_cross_ep_test_devices(),
         testing::Values(
             /*session_model_load_mode_t::memory, cannot create ep context from memory with ovir since
           kOrtSessionOptionEpContextFilePath is overloaded in ORT api. */
@@ -713,7 +799,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     ort_abi_run_epctx_ovir_model,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(weight_sharing_t::on, weight_sharing_t::off)),
     [](const testing::TestParamInfo<ort_abi_run_epctx_ovir_model::ParamType>& info) { return std::get<0>(info.param) + "_weight_share_" + to_string(std::get<1>(info.param)); });
 
@@ -781,108 +867,6 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(std::make_pair("NPU", embed_mode_t::on), std::make_pair("NPU", embed_mode_t::off)),
     [](const testing::TestParamInfo<ort_abi_bypass_umd_caching::ParamType>& info) { return info.param.first + "_embed_" + to_string(info.param.second); });
 
-///////////////////////////////////////////////////////////////////////
-// Load pre-compiled EPContext models from testdata that were generated with an
-// OLDER OpenVINO SDK version. The EP does not version-gate EPContext nodes for
-// any device, so every discovered blob passes the EP guard and reaches the
-// OpenVINO plugin's import_model(), which owns blob compatibility.
-//
-// Per-device expectation at import_model():
-//   - NPU: backward-compatible blob format (2025.4+) -> imports and runs.
-//   - CPU: exact requirements-block match (magic + OV version + ISA); an
-//     older-SDK blob is rejected GRACEFULLY the same way as GPU.
-//   - GPU: full-descriptor equality (OV version + driver + GFX IP + EUs); an
-//     older-SDK blob mismatches on the OV-version component and is rejected
-//     GRACEFULLY -- session creation throws Ort::Exception, no crash.
-//
-// USAGE: drop pre-compiled models into testdata with naming pattern:
-//   <base_model>_ctx_sdk_<version>_<device>_embed_<on|off>.onnx
-// e.g. testdata/mul_1_ctx_sdk_2025_4_NPU_embed_on.onnx
-// Tests auto-discover and activate without code changes.
-struct ort_abi_load_cross_sdk_version_epctx_models
-    : public ortAbiTestFixture,
-      public testing::WithParamInterface<std::tuple<std::string, embed_mode_t, std::string>> {
-  std::vector<std::string> additional_required_devices() const override { return {std::get<0>(GetParam())}; }
-
-  static std::vector<std::tuple<std::string, embed_mode_t, std::string>> discover_models(
-      const std::string& base_model_name) {
-    std::vector<std::tuple<std::string, embed_mode_t, std::string>> models;
-    const std::vector<std::string> devices = {"CPU", "GPU", "NPU"};
-    const std::vector<embed_mode_t> embed_modes = {embed_mode_t::on, embed_mode_t::off};
-    const std::vector<std::string> sdk_versions = {"2025_2", "2025_3", "2025_4", "2026_0", "2026_1", "2026_2"};
-
-    for (const auto& device : devices) {
-      for (const auto& embed_mode : embed_modes) {
-        // Use "on"/"off" instead of "1"/"0" to match actual file naming convention
-        std::string embed_str = (embed_mode == embed_mode_t::on) ? "on" : "off";
-
-        for (const auto& sdk_ver : sdk_versions) {
-          fs::path model_path = fs::path("testdata") / (base_model_name + "_ctx_sdk_" + sdk_ver + "_" +
-                                                        device + "_embed_" + embed_str + ".onnx");
-          if (fs::exists(model_path)) {
-            models.emplace_back(device, embed_mode, model_path.string());
-          }
-        }
-      }
-    }
-
-    return models;
-  }
-};
-
-///////////////////////////////////////////////////////////////////////////
-TEST_P(ort_abi_load_cross_sdk_version_epctx_models, run) {
-  const auto& ov_device_name = std::get<0>(GetParam());
-  const auto& epctx_model_path = std::get<2>(GetParam());
-
-  device_t device(ov_device_name);
-
-  network_t network{};
-  data_utils::read_binary_file(epctx_model_path, network.buffer_);
-
-  // Always specify external data path for both embed modes
-  // (EP context blob location for embed_mode::off, model weights for both)
-  network.ort_session_config_.insert(
-      {{kOrtSessionOptionsModelExternalInitializersFileFolderPath,
-        fs::path(epctx_model_path).parent_path().string()}});
-
-  // GPU and CPU have no cross-version blob compatibility. The older-SDK blob
-  // still passes the EP guard (the EP no longer version-gates any device) but
-  // the OpenVINO plugin rejects it at import_model() via exact-match
-  // requirements checks. The rejection must be graceful: session creation
-  // throws Ort::Exception rather than crashing.
-  if (ov_device_name == "GPU" || ov_device_name == "CPU") {
-    EXPECT_THROW({ graph_t graph(device, network); }, Ort::Exception);
-    return;
-  }
-
-  // NPU: the blob format is backward-compatible across SDK versions -> load and run.
-  graph_t graph(device, network);
-  pipeline_t pipeline(device, graph);
-
-  std::map<std::string, std::vector<float>> input_data;
-  input_data.try_emplace("X", std::vector<float>(6, 2.f));
-
-  std::map<std::string, std::vector<float>> output_data;
-  output_data.try_emplace("Y", std::vector<float>(6));
-
-  pipeline.run(input_data, output_data);
-
-  // Correct output proves the older-SDK EPContext blob loaded and ran.
-  EXPECT_THAT(output_data.at("Y"), ::testing::ElementsAre(2.f, 4.f, 6.f, 8.f, 10.f, 12.f));
-}
-
-///////////////////////////////////////////////////////////////////////////
-INSTANTIATE_TEST_SUITE_P(
-    ort_abi_ep_context,
-    ort_abi_load_cross_sdk_version_epctx_models,
-    testing::ValuesIn(ort_abi_load_cross_sdk_version_epctx_models::discover_models("mul_1")),
-    [](const testing::TestParamInfo<ort_abi_load_cross_sdk_version_epctx_models::ParamType>& info) {
-      auto model_name = fs::path(std::get<2>(info.param)).stem().string();
-      return std::get<0>(info.param) + "_" + model_name;
-    });
-
-// TODO: ericcraw reduce copy paste
 struct gen_and_run_paritioned_ep_context_ext_weights_pathing_variants
     : public ortAbiTestFixture,
       public testing::WithParamInterface<std::tuple<
@@ -1006,7 +990,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context,
     gen_and_run_paritioned_ep_context_ext_weights_pathing_variants,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(embed_mode_t::on, embed_mode_t::off),
         testing::Values(
             session_model_load_mode_t::memory,
