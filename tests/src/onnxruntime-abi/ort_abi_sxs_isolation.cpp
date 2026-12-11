@@ -61,7 +61,7 @@ static std::vector<std::wstring> FindLoadedModules(std::wstring_view name_fragme
 struct scoped_ep_registration {
   scoped_ep_registration(Ort::Env& env, const char* name, const ORTCHAR_T* path)
       : env_(env), name_(name) {
-    env_.RegisterExecutionProviderLibrary(name_, path);
+    ovep_tests::register_ep_library(env_, name_, path);
   }
   ~scoped_ep_registration() { env_.UnregisterExecutionProviderLibrary(name_); }
 

@@ -4,19 +4,12 @@
 
 #pragma once
 
-#include <string_view>
 #include <string>
-#include <istream>
 #include <utility>
 
 namespace onnxruntime {
 namespace openvino_ep {
 namespace utils {
-
-bool IsModelStreamXML(std::istream& model_stream);
-static inline bool IsXmlHeader(std::string_view header) {
-  return header.rfind("<?xml", 0) == 0 && header.find("<net ") != std::string::npos;
-}
 
 // Common parsing utilities
 std::string TrimWhitespace(const std::string& str);

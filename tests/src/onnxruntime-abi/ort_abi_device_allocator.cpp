@@ -16,7 +16,14 @@ using pipeline_t = ortAbiTestFixture::pipeline_wrapper_t;
 using io_binding_t = ortAbiTestFixture::io_binding_wrapper_t;
 using memory_info_wrapper_t = ortAbiTestFixture::memory_info_wrapper_t;
 
-struct ort_abi_device_allocator : public ortAbiSingleDeviceTestFixture {};
+struct ort_abi_device_allocator : public ortAbiSingleDeviceTestFixture {
+  std::vector<OrtDeviceMemoryType> expected_memory_types(const Ort::ConstEpDevice& ep_device) const {
+    if (matches_openvino_device_target(ep_device, "dGPU")) {
+      return {OrtDeviceMemoryType_HOST_ACCESSIBLE, OrtDeviceMemoryType_DEFAULT};
+    }
+    return {OrtDeviceMemoryType_HOST_ACCESSIBLE};
+  }
+};
 
 ///////////////////////////////////////////////////////////////////////
 struct ort_abi_device_allocator_timing
@@ -28,12 +35,19 @@ struct ort_abi_device_allocator_timing
 ///////////////////////////////////////////////////////////////////////
 TEST_P(ort_abi_device_allocator, check_meminfo) {
   device_t device(GetParam());
+  ASSERT_TRUE(device.is_device(GetParam()));
 
-  auto host_accessible_mi = device.ep_device_.at(0).GetMemoryInfo(OrtDeviceMemoryType_HOST_ACCESSIBLE);
+  auto host_accessible_mi = device.get_memory_info(OrtDeviceMemoryType_HOST_ACCESSIBLE);
   EXPECT_NE(host_accessible_mi, nullptr);
 
-  auto default_mi = device.ep_device_.at(0).GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
-  EXPECT_EQ(default_mi, nullptr);  // EP no longer registers a device-typed DEFAULT memory info
+  auto default_mi = device.get_memory_info(OrtDeviceMemoryType_DEFAULT);
+  if (device.is_device("dGPU")) {
+    ASSERT_NE(default_mi, nullptr);
+    EXPECT_EQ(default_mi.GetDeviceMemoryType(), OrtDeviceMemoryType_DEFAULT);
+    EXPECT_EQ(default_mi.GetDeviceType(), OrtMemoryInfoDeviceType_GPU);
+  } else {
+    EXPECT_EQ(default_mi, nullptr);
+  }
 }
 
 ///////////////////////////////////////////////////////////////////////
@@ -45,12 +59,13 @@ TEST_P(ort_abi_device_allocator, shared_allocator_get_create_release) {
   device_t device(GetParam());
   const auto& ep_device = device.ep_device_.front();
 
-  for (auto mem_type : {OrtDeviceMemoryType_HOST_ACCESSIBLE}) {
+  for (auto mem_type : expected_memory_types(ep_device)) {
+    SCOPED_TRACE(static_cast<int>(mem_type));
     auto mem_info = ep_device.GetMemoryInfo(mem_type);
     ASSERT_NE(static_cast<const OrtMemoryInfo*>(mem_info), nullptr);
 
     auto created = env_.CreateSharedAllocator(ep_device, mem_type, OrtDeviceAllocator, nullptr);
-    EXPECT_NE(static_cast<OrtAllocator*>(created), nullptr);
+    ASSERT_NE(static_cast<OrtAllocator*>(created), nullptr);
 
     auto fetched = env_.GetSharedAllocator(mem_info);
     ASSERT_NE(static_cast<OrtAllocator*>(fetched), nullptr);
@@ -67,11 +82,18 @@ TEST_P(ort_abi_device_allocator, shared_allocator_copy_tensors) {
   device_t device(GetParam());
   const auto& ep_device = device.ep_device_.front();
 
-  constexpr auto mem_type = OrtDeviceMemoryType_HOST_ACCESSIBLE;
-  auto device_alloc = env_.CreateSharedAllocator(ep_device, mem_type, OrtDeviceAllocator, nullptr);
-  ASSERT_NE(static_cast<OrtAllocator*>(device_alloc), nullptr);
+  for (auto mem_type : expected_memory_types(ep_device)) {
+    SCOPED_TRACE(static_cast<int>(mem_type));
+    auto mem_info = ep_device.GetMemoryInfo(mem_type);
+    ASSERT_NE(mem_info, nullptr);
+    auto device_alloc = env_.CreateSharedAllocator(ep_device, mem_type, OrtDeviceAllocator, nullptr);
+    ASSERT_NE(static_cast<OrtAllocator*>(device_alloc), nullptr);
 
-  {
+    auto release_allocator = std::shared_ptr<void>(static_cast<OrtAllocator*>(device_alloc), [&](void*) {
+      Ort::Status status{Ort::GetApi().ReleaseSharedAllocator(env_, ep_device, mem_type)};
+      EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    });
+
     const auto& model_info = model_library_t::GetModel("mul_1");
     auto input_data = model_info.load_input_data<float>();
 
@@ -121,9 +143,7 @@ TEST_P(ort_abi_device_allocator, shared_allocator_copy_tensors) {
       actual_outputs[name] = to_byte_vec(host_out);
     }
     model_info.validate_outputs(actual_outputs);
-  }  // all Ort::Values destroyed before release
-
-  env_.ReleaseSharedAllocator(ep_device, mem_type);
+  }
 }
 
 ///////////////////////////////////////////////////////////////////////
@@ -203,8 +223,12 @@ TEST_P(ort_abi_device_allocator, create_tensor_at_offset) {
 TEST_P(ort_abi_device_allocator_timing, run) {
   constexpr size_t iterations = 1000;
 
-  device_t device(std::get<0>(GetParam()));
-  bool is_io_binding = std::get<1>(GetParam());
+  const auto& [device_name, is_io_binding] = GetParam();
+  device_t device(device_name);
+  ASSERT_FALSE(device.ep_device_.empty());
+  const auto& ep_device = device.ep_device_.front();
+  const bool is_meta_device = device_name.contains(':');
+  const bool is_discrete_gpu = device.is_device("dGPU");
 
   auto time_pipeline = [&](pipeline_t& pipeline) {
     std::vector<ovep_tests::timer_t> timer;
@@ -228,6 +252,7 @@ TEST_P(ort_abi_device_allocator_timing, run) {
   // memory
   auto cpu_mem_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
   network_t cpu_network{};
+  cpu_network.ort_enable_io_binding_ = is_io_binding;
   data_utils::read_binary_file("testdata/mul_2_large.onnx", cpu_network.buffer_);
   graph_t cpu_graph(device, cpu_network);
   pipeline_t cpu_pipeline(device, cpu_graph, cpu_mem_info.GetConst());
@@ -246,12 +271,27 @@ TEST_P(ort_abi_device_allocator_timing, run) {
 
   memory_info_wrapper_t host_accessible_mi{device, OrtDeviceMemoryType_HOST_ACCESSIBLE};
   auto latency_host_accessible = run(host_accessible_mi);
-  OVEP_TESTS_LOG_INFO << "latency: cpu_allocator: " << latency_cpu_allocator
-                      << " ms, host_accessible: " << latency_host_accessible << " ms";
+  auto default_mi = ep_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  if (is_discrete_gpu) {
+    ASSERT_NE(default_mi, nullptr);
+  }
 
-  if (std::get<0>(GetParam()).find(":") == std::string::npos) {
-    // We only expect a difference for non-meta devices. Meta devices don't have a native host accessible allocator.
-    EXPECT_LT(latency_host_accessible, latency_cpu_allocator);
+  double latency_default = 0.0;
+  if (default_mi) {
+    latency_default = run(default_mi);
+  }
+  OVEP_TESTS_LOG_INFO << "latency: cpu_allocator: " << latency_cpu_allocator
+                      << " ms, host_accessible: " << latency_host_accessible
+                      << " ms" << (latency_default ? ", default: " + std::to_string(latency_default) + " ms" : "");
+
+  // Meta devices have no native allocator
+  // dGPU host-accessible may not be faster than CPU allocator (which triggers a copy to VRAM)
+  if (!is_meta_device) {
+    if (!is_discrete_gpu) {
+      EXPECT_LT(latency_host_accessible, latency_cpu_allocator);
+    } else {
+      EXPECT_LT(latency_default, latency_cpu_allocator);
+    }
   }
 }
 
@@ -259,14 +299,15 @@ TEST_P(ort_abi_device_allocator_timing, run) {
 INSTANTIATE_TEST_SUITE_P(
     physical_devices,
     ort_abi_device_allocator,
-    ortAbiSingleDeviceTestFixture::all_devices(),
+    testing::Values("CPU", "iGPU", "dGPU", "NPU"),
     [](const testing::TestParamInfo<ort_abi_device_allocator::ParamType>& info) { return info.param; });
 
 ///////////////////////////////////////////////////////////////////////////
 INSTANTIATE_TEST_SUITE_P(
     direct_tensor_usage,
     ort_abi_device_allocator_timing,
-    testing::Values(std::make_tuple("NPU", false), std::make_tuple("GPU", false), std::make_tuple("AUTO:CPU,GPU", false)),
+    testing::Values(std::make_tuple("NPU", false), std::make_tuple("iGPU", false), std::make_tuple("dGPU", false),
+                    std::make_tuple("AUTO:CPU,GPU", false)),
     [](const testing::TestParamInfo<ort_abi_device_allocator_timing::ParamType>& info) {
       std::string result = std::get<0>(info.param);
       std::replace(result.begin(), result.end(), ':', '_');
@@ -278,7 +319,8 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     io_binding,
     ort_abi_device_allocator_timing,
-    testing::Values(std::make_tuple("NPU", true), std::make_tuple("GPU", true), std::make_tuple("AUTO:CPU,GPU", true)),
+    testing::Values(std::make_tuple("NPU", true), std::make_tuple("iGPU", true), std::make_tuple("dGPU", true),
+                    std::make_tuple("AUTO:CPU,GPU", true)),
     [](const testing::TestParamInfo<ort_abi_device_allocator_timing::ParamType>& info) {
       std::string result = std::get<0>(info.param);
       std::replace(result.begin(), result.end(), ':', '_');

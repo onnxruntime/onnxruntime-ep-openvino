@@ -5,6 +5,7 @@
 #pragma once
 
 #include "env.h"
+#include "ep_registration.h"
 #include "test_availability.h"
 #include "ort_abi_device_wrapper.h"
 #include "ort_abi_session_options_wrapper.h"
@@ -57,7 +58,7 @@ struct ortAbiTestFixture : public ::testing::Test {
   static fs::path GetPluginProviderPath() {
     auto path = ovep_tests::get_environment_variable("OVEP_TESTS_ORT_EP_LIBRARY_PATH");
     if (path.has_value()) {
-      return fs::path(*path);
+      return fs::absolute(ovep_tests::path_from_utf8(*path));
     }
     return default_abi_ep_library_path;
   }
@@ -137,7 +138,7 @@ struct ortAbiTestFixture : public ::testing::Test {
 
   ///////////////////////////////////////////////////////////////////////////
   void RegisterPluginProvider(const fs::path& library_path) {
-    env_.RegisterExecutionProviderLibrary("OpenVINOExecutionProvider", library_path.native().c_str());
+    ovep_tests::register_ep_library(env_, "OpenVINOExecutionProvider", library_path);
 
     loaded_ep_ =
         library_path.generic_string().find(default_abi_ep_library_path.generic_string()) != std::string::npos
@@ -184,8 +185,13 @@ struct ortAbiTestFixture : public ::testing::Test {
 struct ortAbiSingleDeviceTestFixture
     : public ortAbiTestFixture,
       public testing::WithParamInterface<std::string> {
+  static const std::vector<std::string>& all_device_names() {
+    static const std::vector<std::string> devices{"CPU", "iGPU", "dGPU", "NPU"};
+    return devices;
+  }
+
   static auto all_devices() {
-    return testing::Values(std::string{"CPU"}, std::string{"GPU"}, std::string{"NPU"});
+    return testing::ValuesIn(all_device_names());
   }
 
   std::vector<std::string> additional_required_devices() const override { return {GetParam()}; }

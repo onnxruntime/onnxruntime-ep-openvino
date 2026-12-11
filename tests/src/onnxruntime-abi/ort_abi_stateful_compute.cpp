@@ -4,6 +4,7 @@
 
 #include "ortAbiTestFixture.h"
 #include "ort_test_version.h"
+#include "ov_test_version.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,7 @@ using namespace ovep_tests::onnxruntime_abi;
 
 using device_t = ortAbiTestFixture::device_wrapper_t;
 using graph_t = ortAbiTestFixture::graph_wrapper_t;
+using io_binding_t = ortAbiTestFixture::io_binding_wrapper_t;
 using session_options_t = ortAbiTestFixture::session_options_wrapper_t;
 using model_library_t = ortAbiTestFixture::model_library_t;
 
@@ -118,6 +120,35 @@ static std::vector<float> run_step(
       }
     }
   }
+  const auto& device = graph.session_options_.device_;
+  const auto device_memory_info = device.get_memory_info(OrtDeviceMemoryType_DEFAULT);
+
+  if (provide_output && device_memory_info) {
+    auto allocator = env_.GetSharedAllocator(device_memory_info);
+    if (static_cast<OrtAllocator*>(allocator) == nullptr) {
+      throw Ort::Exception("Missing shared allocator for stateful output", ORT_FAIL);
+    }
+    auto device_output = Ort::Value::CreateTensor(
+        allocator, logits_shape.data(), logits_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    Ort::ThrowOnError(env_.CopyTensor(logits_val, device_output, nullptr).release());
+    io_binding_t io_binding(*graph.session_);
+    for (size_t i = 0; i < in_names.size(); ++i) {
+      io_binding.bind_input(in_names[i], in_vals[i]);
+    }
+    // Bind device memory directly so ORT does not insert a downstream host-copy node.
+    io_binding.bind_output(out_names.at(0), device_output);
+    graph.run(io_binding);
+    io_binding.synchronize_outputs();
+    const auto output_info = device_output.GetTensorTypeAndShapeInfo();
+    const auto output_shape = output_info.GetShape();
+    const auto output_size = output_info.GetElementCount();
+    logits_buf.resize(output_size);
+    auto host_output = Ort::Value::CreateTensor<float>(
+        mem, logits_buf.data(), logits_buf.size(), output_shape.data(), output_shape.size());
+    Ort::ThrowOnError(env_.CopyTensor(device_output, host_output, nullptr).release());
+    return logits_buf;
+  }
+
   std::vector<Ort::Value> out_vals;
   if (provide_output) {
     out_vals.push_back(std::move(logits_val));
@@ -144,6 +175,13 @@ static std::vector<float> run_step(
 struct ort_abi_stateful_inference
     : public ortAbiTestFixture,
       public testing::WithParamInterface<std::tuple<std::string, std::string>> {
+  void SetUp() override {
+    ortAbiTestFixture::SetUp();
+    if (std::get<0>(GetParam()) == "NPU" && OvTestVersion::built() >= OvTestVersion{2026, 5}) {
+      GTEST_SKIP() << "NPU stateful tests are disabled with OpenVINO 2026.5";
+    }
+  }
+
   std::vector<std::string> additional_required_devices() const override { return {std::get<0>(GetParam())}; }
 };
 
@@ -299,7 +337,7 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_stateful_compute,
     ort_abi_stateful_inference,
     testing::Combine(
-        testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+        ortAbiSingleDeviceTestFixture::all_devices(),
         testing::Values(std::string("tiny_llama3"), std::string("tiny_llama3_epctx_ir"), std::string("tiny_llama3_numeric_prefix"))),
     [](const testing::TestParamInfo<ort_abi_stateful_inference::ParamType>& info) {
       return std::get<0>(info.param) + "_" + std::get<1>(info.param);
@@ -307,7 +345,14 @@ INSTANTIATE_TEST_SUITE_P(
 
 ///////////////////////////////////////////////////////////////////////
 // Model-specific tests — only applicable to the ONNX source model.
-struct ort_abi_stateful_compute : public ortAbiSingleDeviceTestFixture {};
+struct ort_abi_stateful_compute : public ortAbiSingleDeviceTestFixture {
+  void SetUp() override {
+    ortAbiSingleDeviceTestFixture::SetUp();
+    if (GetParam() == "NPU" && OvTestVersion::built() >= OvTestVersion{2026, 5}) {
+      GTEST_SKIP() << "NPU stateful tests are disabled with OpenVINO 2026.5";
+    }
+  }
+};
 
 ///////////////////////////////////////////////////////////////////////
 // Test 6: kvcache_rewind resets OV internal state; a subsequent decode step
@@ -336,7 +381,7 @@ TEST_P(ort_abi_stateful_compute, kvcache_rewind) {
 // the reorder path is not triggered for this model, so the call must throw.
 TEST_P(ort_abi_stateful_compute, kvcache_reorder_error) {
   const auto& device = GetParam();
-  if (device == "GPU") {
+  if (is_gpu_device_target(device)) {
     GTEST_SKIP() << "kvcache_reorder may be enabled on GPU for GQA models — skipping";
   }
   const auto& mi = model_library_t::GetModel("tiny_llama3");

@@ -23,7 +23,7 @@ using session_options_t = ortAbiTestFixture::session_options_wrapper_t;
 // enables sharing via WeightFileManager. Ordering matters: the GPU session must load first because the
 // NPU import path only triggers after a GPU mapping already exists.
 struct ort_abi_cross_device_shared_weights_fixture : public ortAbiTestFixture {
-  std::vector<std::string> additional_required_devices() const override { return {"GPU", "NPU"}; }
+  std::vector<std::string> additional_required_devices() const override { return {"iGPU", "NPU"}; }
 
   const auto& get_model_info() { return model_library_t::GetModel("gemm_external"); }
 
@@ -49,7 +49,7 @@ struct ort_abi_cross_device_shared_weights_fixture : public ortAbiTestFixture {
   // the native partition names while the active shared context preserves the common ep_cache_context path.
   void generate_common_ep_context(const fs::path& gpu_ctx_path, const fs::path& npu_ctx_path) {
     session_options_t gpu_options{
-        device_t("GPU"),
+        device_t("iGPU"),
         {{kOrtSessionOptionEpContextEnable, "1"},
          {kOrtSessionOptionShareEpContexts, "1"},
          {kOrtSessionOptionStopShareEpContexts, "0"},
@@ -95,7 +95,7 @@ struct ort_abi_cross_device_shared_weights_fixture : public ortAbiTestFixture {
 
 ///////////////////////////////////////////////////////////////////////////
 TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_external_weights) {
-  device_t gpu("GPU");
+  device_t gpu("iGPU");
   device_t npu("NPU");
 
   const auto gpu_ctx = temp_dir_ / "gemm_external_ctx_GPU.onnx";
@@ -103,7 +103,7 @@ TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_external_weigh
 
   // Generate one shared EPContext model per device from the same source model. Both reference the
   // same source-model external weights file, so the weights can be shared across devices at load.
-  generate_ep_context("GPU", gpu_ctx);
+  generate_ep_context("iGPU", gpu_ctx);
   generate_ep_context("NPU", npu_ctx);
 
   std::vector<std::unique_ptr<builtin_session_t>> sessions;
@@ -119,7 +119,7 @@ TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_external_weigh
 
   // GPU loads first and allocates the weights (iGPU host tensor). This must precede the NPU session so
   // the NPU import path finds the existing "GPU.0" mapping to reuse.
-  sessions.emplace_back(load_ep_context("GPU", gpu_ctx));
+  sessions.emplace_back(load_ep_context("iGPU", gpu_ctx));
   sessions.back()->run_and_validate();
 
   // Measure only the memory added by the NPU session.
@@ -142,7 +142,7 @@ TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_external_weigh
 }
 
 TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_weights_with_common_ep_context) {
-  device_t gpu("GPU");
+  device_t gpu("iGPU");
   device_t npu("NPU");
 
   const auto gpu_ctx = temp_dir_ / "gemm_external_ctx_shared_GPU.onnx";
@@ -155,7 +155,7 @@ TEST_F(ort_abi_cross_device_shared_weights_fixture, gpu_npu_share_weights_with_c
 
   std::vector<std::unique_ptr<builtin_session_t>> sessions;
 
-  sessions.emplace_back(load_ep_context("GPU", gpu_ctx));
+  sessions.emplace_back(load_ep_context("iGPU", gpu_ctx));
   // Run GPU session to fault resident weights before counter starts (important when gpu uses cpu_va).
   // Otherwise NPU load is first to touch and mmap is charged to NPU, even though genuinely shared.
   sessions.back()->run_and_validate();

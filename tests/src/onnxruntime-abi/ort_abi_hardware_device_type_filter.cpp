@@ -130,8 +130,8 @@ TEST(ort_abi_hardware_device_type_filter_invalid_value, rejects_invalid_filter_v
       {
         bool threw = false;
         try {
-          env_.RegisterExecutionProviderLibrary("OpenVINOExecutionProvider",
-                                                ortAbiTestFixture::GetPluginProviderPath().native().c_str());
+          ovep_tests::register_ep_library(env_, "OpenVINOExecutionProvider",
+                                          ortAbiTestFixture::GetPluginProviderPath());
         } catch (const Ort::Exception&) {
           threw = true;
         }
@@ -150,8 +150,8 @@ TEST(ort_abi_hardware_device_type_filter_virtual, enumerates_virtual_devices_whe
 
   EXPECT_EXIT(
       {
-        env_.RegisterExecutionProviderLibrary("OpenVINOExecutionProvider",
-                                              ortAbiTestFixture::GetPluginProviderPath().native().c_str());
+        ovep_tests::register_ep_library(env_, "OpenVINOExecutionProvider",
+                                        ortAbiTestFixture::GetPluginProviderPath());
         bool saw_npu = false;
         for (const auto& device : env_.GetEpDevices()) {
           std::string_view ep_name = device.EpName();
@@ -175,8 +175,8 @@ TEST(ort_abi_hardware_device_type_filter_virtual, excludes_virtual_devices_when_
 
   EXPECT_EXIT(
       {
-        env_.RegisterExecutionProviderLibrary("OpenVINOExecutionProvider",
-                                              ortAbiTestFixture::GetPluginProviderPath().native().c_str());
+        ovep_tests::register_ep_library(env_, "OpenVINOExecutionProvider",
+                                        ortAbiTestFixture::GetPluginProviderPath());
         bool saw_any = false;
         for (const auto& device : env_.GetEpDevices()) {
           std::string_view ep_name = device.EpName();

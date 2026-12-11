@@ -85,7 +85,7 @@ TEST_P(ort_abi_import_cpu_va, null_importer_for_cpu_and_gpu) {
 INSTANTIATE_TEST_SUITE_P(
     ort_abi_import_cpu_va,
     ort_abi_import_cpu_va,
-    testing::Values("CPU", "GPU", "NPU"),
+    ortAbiSingleDeviceTestFixture::all_devices(),
     [](const testing::TestParamInfo<ort_abi_import_cpu_va::ParamType>& info) { return info.param; });
 
 ///////////////////////////////////////////////////////////////////////

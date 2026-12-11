@@ -25,7 +25,7 @@
 #include "openvino/frontend/manager.hpp"
 #include "ov_custom_allocator.h"
 #include "ov_shared_context.h"
-#include "ov_bin_manager.h"
+#include "ov_ep_context_session.h"
 #include "ov_device.h"
 #include "ov_plugin_options.h"
 
@@ -85,16 +85,13 @@ class OpenVINOEpPlugin : public OrtEp {
                    MemoryInfos memory_infos);
   ~OpenVINOEpPlugin();
 
-  // Version-agnostic forms of the ORT v28+ EPContext named-buffer callbacks.
-  using EpContextWriteFunc = std::function<void(std::string_view name, std::span<const uint8_t> data)>;
-  using EpContextReadFunc = std::function<OwnedBuffer(std::string_view name)>;
-
-  // Wraps the raw ORT v28+ callback pointers/state into EpContextWriteFunc / EpContextReadFunc.
+  // Wraps the raw ORT v31+ callback pointers/state into EpContextWriteFunc / EpContextReadFunc.
   // Templated so this header never has to name OrtWriteNamedBufferFunc / OrtReadNamedBufferFunc.
   // The read wrapper also fetches/creates the EP's EPContext allocator; both wrappers throw on
   // host callback failure instead of returning a status.
   template <typename WriteFn, typename ReadFn>
-  void SetRawEpContextDataCallbacks(WriteFn write_fn, void* write_state, ReadFn read_fn, void* read_state) {
+  void SetRawEpContextDataCallbacks(WriteFn write_fn, void* write_state, ReadFn read_fn, void* read_state,
+                                    std::shared_ptr<void> config) {
     EpContextWriteFunc wrapped_write;
     if (write_fn != nullptr) {
       wrapped_write = [write_fn, write_state](std::string_view name, std::span<const uint8_t> data) {
@@ -107,17 +104,20 @@ class OpenVINOEpPlugin : public OrtEp {
     if (read_fn != nullptr) {
       wrapped_read = [this, read_fn, read_state](std::string_view name) -> OwnedBuffer {
         const std::string name_str(name);
-        auto ep_ctx_alloc = GetOrCreateEpCtxAllocator();
-        OrtAllocator* allocator = ep_ctx_alloc ? ep_ctx_alloc.get() : nullptr;
-        if (allocator == nullptr) {
-          Ort::ThrowOnError(ort_api.GetAllocatorWithDefaultOptions(&allocator));
-        }
+        auto allocator = GetOrCreateEpCtxAllocator();
         void* raw_buf = nullptr;
         size_t buf_size = 0;
-        Ort::ThrowOnError(read_fn(read_state, name_str.c_str(), allocator, &raw_buf, &buf_size));
-        // ep_ctx_alloc is captured so the OVRTAllocator (if any) outlives this buffer even if
+        Ort::Status status{read_fn(read_state, name_str.c_str(), allocator.get(), &raw_buf, &buf_size)};
+        // The allocator is captured so it outlives this buffer even if
         // the provider is torn down before the SharedContext releases it.
-        auto owner = std::shared_ptr<void>(raw_buf, [ep_ctx_alloc, allocator](void* p) { allocator->Free(allocator, p); });
+        auto owner = std::shared_ptr<void>(raw_buf, [allocator = std::move(allocator)](void* p) {
+          if (p != nullptr) {
+            allocator->Free(allocator.get(), p);
+          }
+        });
+        Ort::ThrowOnError(status.release());
+        OVEP_ENFORCE(raw_buf != nullptr || buf_size == 0, "EPContext read callback returned a null buffer with nonzero size.");
+        OVEP_ENFORCE(buf_size != 0, "EPContext read callback returned an empty native blob.");
         return OwnedBuffer{
             .data = std::span<const uint8_t>(static_cast<const uint8_t*>(raw_buf), buf_size),
             .owner = std::move(owner),
@@ -125,17 +125,13 @@ class OpenVINOEpPlugin : public OrtEp {
       };
     }
 
-    ep_ctx_write_fn_ = std::move(wrapped_write);
-    ep_ctx_read_fn_ = std::move(wrapped_read);
+    ep_ctx_config_ = std::move(config);
+    ep_context_session_.SetDataCallbacks(std::move(wrapped_write), std::move(wrapped_read));
   }
 
   OVEP_DISABLE_COPY_AND_MOVE(OpenVINOEpPlugin)
 
   struct ModelInitializerInfo;
-  struct ModelFilePaths {
-    std::filesystem::path model_path;
-    std::filesystem::path output_model_path;
-  };
 
   const char* GetName() const noexcept {
     return name_.c_str();
@@ -147,6 +143,7 @@ class OpenVINOEpPlugin : public OrtEp {
 
   OrtStatus* GetCapability(const OrtGraph* graph, OrtEpGraphSupportInfo* graph_support_info);
   OrtStatus* GetDefaultMemoryDevice(const OrtMemoryDevice** device) const;
+  OrtStatus* GetEpContextDataCallbackSupport(uint32_t* supported_flags) const;
   OrtStatus* CreateAllocator(const OrtMemoryInfo* memory_info, OrtAllocator** allocator);
   OrtStatus* CreateProfiler(OrtEpProfilerImpl** profiler);
   OrtStatus* GetWeightlessSupport(OrtWeightlessSupport* support) const;
@@ -156,9 +153,8 @@ class OpenVINOEpPlugin : public OrtEp {
 
   const char* GetCompiledModelCompatibilityInfo(const OrtGraph* graph);
 
-  OrtStatus* InitializeSharedContext(const OrtGraph* graph);
-
-  TransformationPipeline BuildTransformationPipeline(const ModelFilePaths& paths, const std::string& output_node_name);
+  TransformationPipeline BuildTransformationPipeline(const ModelFilePaths& paths, const std::string& output_node_name,
+                                                     Ort::ConstGraph graph);
   OrtStatus* SetDynamicOptions(const char* const* option_keys, const char* const* option_values, size_t num_options);
 
   OrtStatus* GetFilePaths(const OrtGraph* graph, ModelFilePaths& paths) const;
@@ -168,7 +164,7 @@ class OpenVINOEpPlugin : public OrtEp {
  private:
   // Lazily creates and returns the OVRTAllocator for EPContext reads.
   // Returns null when memory_infos_.cpu_input_ is null (meta-device / virtual factory).
-  std::shared_ptr<OVRTAllocator> GetOrCreateEpCtxAllocator() const;
+  std::shared_ptr<OrtAllocator> GetOrCreateEpCtxAllocator() const;
 
  private:
   std::string name_;
@@ -179,10 +175,9 @@ class OpenVINOEpPlugin : public OrtEp {
   std::shared_ptr<ov::Core> ov_core_;
 
   mutable std::mutex ep_ctx_allocator_mutex_;
-  mutable std::shared_ptr<OVRTAllocator> ep_ctx_allocator_;
+  mutable std::shared_ptr<OrtAllocator> ep_ctx_allocator_;
 
-  std::shared_ptr<SharedContextManager> shared_context_manager_;
-  std::shared_ptr<SharedContext> shared_context_;
+  EpContextSession ep_context_session_;
   std::shared_ptr<ov::frontend::FrontEndManager> onnx_fe_manager_;
 
   const OpenVINOEpPluginOptions options_;
@@ -191,8 +186,7 @@ class OpenVINOEpPlugin : public OrtEp {
   std::string cached_compatibility_info_;
   MemoryInfos memory_infos_;
 
-  EpContextWriteFunc ep_ctx_write_fn_;
-  EpContextReadFunc ep_ctx_read_fn_;
+  std::shared_ptr<void> ep_ctx_config_;
 };
 
 }  // namespace openvino_ep_plugin

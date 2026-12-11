@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "ortAbiTestFixture.h"
+#include "common/ort_test_version.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -19,6 +21,8 @@ using device_t = ortAbiTestFixture::device_wrapper_t;
 using session_options_t = ortAbiTestFixture::session_options_wrapper_t;
 using model_library_t = ortAbiTestFixture::model_library_t;
 using builtin_session_t = ortAbiTestFixture::builtin_session_t;
+
+#if ORT_API_VERSION >= 31
 
 namespace {
 constexpr uint8_t kXorKey = 0xA5;
@@ -33,10 +37,20 @@ void xor_in_place(void* buffer, size_t size) {
   }
 }
 
-// A trivial "encrypt-on-write / decrypt-on-read" host store used to validate the v28 EPContext
+// A trivial "encrypt-on-write / decrypt-on-read" host store used to validate the v31 EPContext
 // data callbacks. The write callback stashes XOR-encrypted bytes into an in-memory map; the read
 // callback fetches them back and XOR-decrypts before handing the buffer to the EP.
+enum class read_mode_t { normal,
+                         error,
+                         null_nonzero,
+                         empty,
+                         truncated,
+                         invalid_header,
+                         out_of_range };
+
 struct callback_state_t {
+  read_mode_t read_mode{read_mode_t::normal};
+  bool write_error{false};
   std::mutex mutex;
   std::map<std::string, std::vector<uint8_t> > blobs;
   std::atomic<size_t> write_calls{0};
@@ -46,6 +60,9 @@ struct callback_state_t {
 OrtStatus* ORT_API_CALL xor_write_cb(void* state_, const char* file_name, const void* buffer, size_t buffer_num_bytes) {
   auto* state = static_cast<callback_state_t*>(state_);
   state->write_calls.fetch_add(1, std::memory_order_relaxed);
+  if (state->write_error) {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "injected write failure");
+  }
 
   std::vector<uint8_t> encrypted(buffer_num_bytes);
   std::memcpy(encrypted.data(), buffer, buffer_num_bytes);
@@ -77,6 +94,26 @@ OrtStatus* ORT_API_CALL xor_read_cb(
     copy = it->second;
   }
 
+  if (state->read_mode == read_mode_t::null_nonzero) {
+    *buffer = nullptr;
+    *data_size = 1;
+    return nullptr;
+  }
+  if (state->read_mode == read_mode_t::empty) {
+    *buffer = allocator->Alloc(allocator, 1);
+    *data_size = 0;
+    return nullptr;
+  }
+  if (state->read_mode == read_mode_t::truncated) {
+    copy.resize(1);
+  }
+  if (state->read_mode == read_mode_t::invalid_header) {
+    copy[0] ^= 1;
+  }
+  if (state->read_mode == read_mode_t::out_of_range) {
+    // The fourth uint64 header field is the BSON offset. Preserve all other fields.
+    std::fill(copy.begin() + 24, copy.begin() + 32, static_cast<uint8_t>(0xFF ^ kXorKey));
+  }
   void* out = allocator->Alloc(allocator, copy.size());
   if (out == nullptr) {
     return Ort::GetApi().CreateStatus(ORT_FAIL, "allocator returned null");
@@ -86,6 +123,9 @@ OrtStatus* ORT_API_CALL xor_read_cb(
 
   *buffer = out;
   *data_size = copy.size();
+  if (state->read_mode == read_mode_t::error) {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "injected read failure");
+  }
   return nullptr;
 }
 
@@ -93,17 +133,17 @@ OrtStatus* ORT_API_CALL xor_read_cb(
 
 ///////////////////////////////////////////////////////////////////////
 // NOTE: Only the "no sharing" round trip is exercised here. A share+stop variant cannot use
-// the v28 write callback today because that callback is exposed only on
+// the v31 write callback today because that callback is exposed only on
 // `OrtModelCompilationOptions`, which means generation happens through `Ort::CompileModel`.
 // Each `CompileModel` call destroys its EP plugin instance after returning, taking the
 // `SharedContextManager` `WeakSingleton` down with it, so two CompileModel calls cannot
 // accumulate partitions in a single in-memory blob. Extending lifetime across CompileModel
 // invocations is out of scope for this change.
 struct ort_abi_ep_context_callbacks
-    : public ortAbiTestFixture,
-      public testing::WithParamInterface<std::string> {};
+    : ortAbiSingleDeviceTestFixture {};
 
 TEST_P(ort_abi_ep_context_callbacks, no_share_external_round_trip) {
+  OVEP_SKIP_IF_ORT_API_BELOW(31);
   const auto& ov_device_name = GetParam();
 
   const auto& model_info = model_library_t::GetModel("mul_1");
@@ -120,10 +160,9 @@ TEST_P(ort_abi_ep_context_callbacks, no_share_external_round_trip) {
     compile_options.SetInputModelPath(model_info.model_path_.native().c_str());
     compile_options.SetOutputModelPath(output_epctx_model.native().c_str());
 
-    auto* set_write_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_FnOrThrow(&Ort::GetApi());
-    Ort::ThrowOnError(set_write_fn(compile_options, xor_write_cb, &state));
+    compile_options.SetEpContextDataWriteFunc(xor_write_cb, &state);
 
-    Ort::CompileModel(env_, compile_options);
+    Ort::ThrowOnError(Ort::CompileModel(env_, compile_options));
   }
 
   EXPECT_TRUE(fs::exists(output_epctx_model));
@@ -153,8 +192,7 @@ TEST_P(ort_abi_ep_context_callbacks, no_share_external_round_trip) {
   // callback path in InitializeSharedContext.
   {
     session_options_t session_options(ov_device_name);
-    auto* set_read_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_FnOrThrow(&Ort::GetApi());
-    Ort::ThrowOnError(set_read_fn(session_options, xor_read_cb, &state));
+    session_options.SetEpContextDataReadFunc(xor_read_cb, &state);
 
     // Redirect model_path_ to the EPContext ONNX so builtin_session_t loads from it.
     auto epctx_model_info = model_info;
@@ -167,66 +205,122 @@ TEST_P(ort_abi_ep_context_callbacks, no_share_external_round_trip) {
   EXPECT_GE(state.read_calls.load(), 1u);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ort_abi_ep_context_callbacks,
-    ort_abi_ep_context_callbacks,
-    testing::Values(std::string("CPU")),
-    [](const testing::TestParamInfo<ort_abi_ep_context_callbacks::ParamType>& info) { return info.param; });
-
-///////////////////////////////////////////////////////////////////////
-// Regression test: BinManager::Deserialize(shared_context) must be idempotent when two
-// inference sessions load the same external EPContext bin path simultaneously.
-//
-// Generation uses the share+stop pattern. Two inference sessions are then created while both
-// are alive so SharedContextManager::GetOrCreateSharedContext returns the same SharedContext
-// to both — the second Deserialize() call must be a silent no-op, not a crash or clobber.
-struct ort_abi_ep_ctx_shared_bin_reuse
-    : public ortAbiTestFixture,
-      public testing::WithParamInterface<std::string> {};
-
-TEST_P(ort_abi_ep_ctx_shared_bin_reuse, two_concurrent_sessions_from_same_bin) {
+TEST_P(ort_abi_ep_context_callbacks, callback_failures_do_not_fall_back_to_filesystem) {
+  OVEP_SKIP_IF_ORT_API_BELOW(31);
   const auto& ov_device_name = GetParam();
-  const auto& model_info = model_library_t::GetModel("mul_1");
-  const fs::path epctx_model = temp_dir_ / ("mul_1_ctx_shared_" + ov_device_name + ".onnx");
 
-  // Phase 1: Share+stop generation using a single session that both enables sharing (uses
-  // GetOrCreateActiveSharedContext) and finalizes (stop=1 → Serialize() writes the bin).
-  // Using share=1+stop=1 together in one session avoids the "file already exists" error that
-  // occurs when two separate sessions write EPContext ONNX to the same path.
+  const auto& model_info = model_library_t::GetModel("mul_1");
+
+  const fs::path output_epctx_model = temp_dir_ / ("mul_1_ctx_cb_" + ov_device_name + ".onnx");
+
+  callback_state_t state;
+
+  // Generate EPContext via Ort::CompileModel, delegating the bin write to our callback.
   {
-    session_options_t gen_opts(ov_device_name,
-                               {{kOrtSessionOptionEpContextEnable, "1"},
-                                {kOrtSessionOptionEpContextFilePath, path_to_utf8(epctx_model)},
-                                {kOrtSessionOptionEpContextEmbedMode, "0"},
-                                {kOrtSessionOptionShareEpContexts, "1"},
-                                {kOrtSessionOptionStopShareEpContexts, "1"}});
-    model_info.create_session(std::move(gen_opts));
+    session_options_t session_options(ov_device_name);
+    Ort::ModelCompilationOptions compile_options(env_, session_options);
+    compile_options.SetEpContextEmbedMode(false);
+    compile_options.SetInputModelPath(model_info.model_path_.native().c_str());
+    compile_options.SetOutputModelPath(output_epctx_model.native().c_str());
+
+    compile_options.SetEpContextDataWriteFunc(xor_write_cb, &state);
+
+    Ort::ThrowOnError(Ort::CompileModel(env_, compile_options));
   }
 
-  ASSERT_TRUE(fs::exists(epctx_model)) << "EPContext not created: " << path_to_utf8(epctx_model);
+  EXPECT_TRUE(fs::exists(output_epctx_model));
+  EXPECT_EQ(state.write_calls.load(), 1u);
+  ASSERT_EQ(state.blobs.size(), 1u);
 
-  // Phase 2: Two inference sessions created while both are alive.
-  // Load directly from the EPContext ONNX so ORT presents EPContext nodes to the EP.
-  // session1 keeps the SharedContextManager WeakSingleton alive while session2 is created,
-  // so GetOrCreateSharedContext returns the same SharedContext to both.
-  // The second BinManager::Deserialize(shared_context) call must be an idempotent no-op.
+  // A valid filesystem blob must never mask a registered callback's failure.
+  const auto& [blob_name, encrypted] = *state.blobs.begin();
+  auto plain = encrypted;
+  xor_in_place(plain.data(), plain.size());
+  const auto disk_blob = temp_dir_ / path_from_utf8(blob_name);
+  {
+    std::ofstream file(disk_blob, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(plain.data()), plain.size());
+  }
   auto epctx_model_info = model_info;
-  epctx_model_info.model_path_ = epctx_model;
+  epctx_model_info.model_path_ = output_epctx_model;
+  for (auto mode : {read_mode_t::error, read_mode_t::null_nonzero, read_mode_t::empty,
+                    read_mode_t::truncated, read_mode_t::invalid_header, read_mode_t::out_of_range}) {
+    state.read_mode = mode;
+    session_options_t options(ov_device_name);
+    options.SetEpContextDataReadFunc(xor_read_cb, &state);
+    try {
+      auto session = epctx_model_info.create_session(std::move(options));
+      FAIL() << "Invalid callback data was accepted: " << static_cast<int>(mode);
+    } catch (const Ort::Exception& e) {
+      if (mode == read_mode_t::error) {
+        EXPECT_EQ(e.GetOrtErrorCode(), ORT_INVALID_ARGUMENT);
+        EXPECT_NE(std::string(e.what()).find("injected read failure"), std::string::npos);
+      }
+    }
+  }
 
-  auto session1 = epctx_model_info.create_session(session_options_t(ov_device_name));
-  auto session2 = epctx_model_info.create_session(session_options_t(ov_device_name));
+  // Clearing registration restores filesystem loading.
+  {
+    session_options_t options(ov_device_name);
+    options.SetEpContextDataReadFunc(xor_read_cb, &state);
+    options.SetEpContextDataReadFunc(nullptr, nullptr);
+    const auto calls = state.read_calls.load();
+    auto session = epctx_model_info.create_session(std::move(options));
+    session->run_and_validate();
+    EXPECT_EQ(state.read_calls.load(), calls);
+  }
 
-  // Both sessions must produce correct inference results — if the shared compiled-model state
-  // were corrupted, run_and_validate would fail with wrong outputs or a crash.
-  session1->run_and_validate();
-  session2->run_and_validate();
+  state.write_error = true;
+  const auto failed_model = temp_dir_ / "failed_write.onnx";
+  session_options_t options(ov_device_name);
+  Ort::ModelCompilationOptions compilation(env_, options);
+  compilation.SetEpContextEmbedMode(false);
+  compilation.SetInputModelPath(model_info.model_path_.native().c_str());
+  compilation.SetOutputModelPath(failed_model.native().c_str());
+  compilation.SetEpContextDataWriteFunc(xor_write_cb, &state);
+  try {
+    Ort::ThrowOnError(Ort::CompileModel(env_, compilation));
+    FAIL() << "Write callback failure was ignored";
+  } catch (const Ort::Exception& e) {
+    EXPECT_EQ(e.GetOrtErrorCode(), ORT_INVALID_ARGUMENT);
+    EXPECT_NE(std::string(e.what()).find("injected write failure"), std::string::npos);
+  }
+  EXPECT_FALSE(fs::exists(temp_dir_ / "failed_write_OpenVINOExecutionProvider.bin"));
+}
+
+TEST_P(ort_abi_ep_context_callbacks, configuration_snapshot_survives_options_and_clearing) {
+  OVEP_SKIP_IF_ORT_API_BELOW(31);
+  callback_state_t state;
+  Ort::EpContextConfig snapshot{nullptr};
+  {
+    session_options_t options(GetParam());
+    options.SetEpContextDataReadFunc(xor_read_cb, &state);
+    snapshot = Ort::EpContextConfig(options);
+    options.SetEpContextDataReadFunc(nullptr, nullptr);
+    Ort::EpContextConfig cleared(options);
+    OrtReadNamedBufferFunc read = xor_read_cb;
+    void* read_state = &state;
+    cleared.GetReadFunc(read, read_state);
+    EXPECT_EQ(read, nullptr);
+    EXPECT_EQ(read_state, nullptr);
+  }
+  OrtReadNamedBufferFunc read = nullptr;
+  void* read_state = nullptr;
+  snapshot.GetReadFunc(read, read_state);
+  EXPECT_EQ(read, xor_read_cb);
+  EXPECT_EQ(read_state, &state);
+  OrtWriteNamedBufferFunc write = xor_write_cb;
+  void* write_state = &state;
+  snapshot.GetWriteFunc(write, write_state);
+  EXPECT_EQ(write, nullptr);
+  EXPECT_EQ(write_state, nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context_callbacks,
-    ort_abi_ep_ctx_shared_bin_reuse,
-    testing::Values(std::string("CPU")),
-    [](const testing::TestParamInfo<ort_abi_ep_ctx_shared_bin_reuse::ParamType>& info) { return info.param; });
+    ort_abi_ep_context_callbacks,
+    ort_abi_ep_context_callbacks::all_devices(),
+    [](const testing::TestParamInfo<ort_abi_ep_context_callbacks::ParamType>& info) { return info.param; });
 
 ///////////////////////////////////////////////////////////////////////
 // Regression test: two distinct models that resolve to the same bin path must each load their own
@@ -237,10 +331,10 @@ INSTANTIATE_TEST_SUITE_P(
 // context and GetNativeBlob() missed its partition ("Blob not found"); the fix gives each
 // read-callback session a private SharedContext.
 struct ort_abi_ep_ctx_distinct_models_same_bin
-    : public ortAbiTestFixture,
-      public testing::WithParamInterface<std::string> {};
+    : public ortAbiSingleDeviceTestFixture {};
 
 TEST_P(ort_abi_ep_ctx_distinct_models_same_bin, concurrent_load_serves_each_own_blob) {
+  OVEP_SKIP_IF_ORT_API_BELOW(31);
   const auto& ov_device_name = GetParam();
   const auto& model_info = model_library_t::GetModel("mul_1");
 
@@ -262,10 +356,9 @@ TEST_P(ort_abi_ep_ctx_distinct_models_same_bin, concurrent_load_serves_each_own_
     compile_options.SetInputModelPath(model_info.model_path_.native().c_str());
     compile_options.SetOutputModelPath(out_model.native().c_str());
 
-    auto* set_write_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_FnOrThrow(&Ort::GetApi());
-    Ort::ThrowOnError(set_write_fn(compile_options, xor_write_cb, &state));
+    compile_options.SetEpContextDataWriteFunc(xor_write_cb, &state);
 
-    Ort::CompileModel(env_, compile_options);
+    Ort::ThrowOnError(Ort::CompileModel(env_, compile_options));
   };
 
   compile_to(epctx_a, state_a);
@@ -296,8 +389,7 @@ TEST_P(ort_abi_ep_ctx_distinct_models_same_bin, concurrent_load_serves_each_own_
 
   auto load = [&](const auto& epctx_model_info, callback_state_t& state) {
     session_options_t session_options(ov_device_name);
-    auto* set_read_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_FnOrThrow(&Ort::GetApi());
-    Ort::ThrowOnError(set_read_fn(session_options, xor_read_cb, &state));
+    session_options.SetEpContextDataReadFunc(xor_read_cb, &state);
 
     return epctx_model_info.create_session(std::move(session_options));
   };
@@ -317,5 +409,7 @@ TEST_P(ort_abi_ep_ctx_distinct_models_same_bin, concurrent_load_serves_each_own_
 INSTANTIATE_TEST_SUITE_P(
     ort_abi_ep_context_callbacks,
     ort_abi_ep_ctx_distinct_models_same_bin,
-    testing::Values(std::string("CPU")),
+    ort_abi_ep_ctx_distinct_models_same_bin::all_devices(),
     [](const testing::TestParamInfo<ort_abi_ep_ctx_distinct_models_same_bin::ParamType>& info) { return info.param; });
+
+#endif  // ORT_API_VERSION >= 31

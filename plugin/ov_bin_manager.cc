@@ -223,6 +223,8 @@ void BinManager::Deserialize(OwnedBuffer buffer, std::shared_ptr<SharedContext> 
                  "BinManager::Deserialize: buffer is already populated. "
                  "Overwriting it would invalidate tensors that reference the old buffer.");
 
+    OVEP_ENFORCE(!buffer.data.empty() && buffer.data.data() != nullptr, "Cannot deserialize an empty native blob.");
+
     // Take ownership of the caller-supplied bytes and publish a non-owning ov::Tensor view
     // over them. Blob ROI tensors slice into mapped_bin_; buffer_owner_ keeps the underlying
     // bytes alive for as long as any of those slices are reachable.
@@ -329,6 +331,7 @@ void BinManager::DeserializeImpl(std::span<const uint8_t> data, const std::share
 
     BlobContainer container{};
     // Create tensor view from mapped_bin_ (which holds the underlying buffer)
+    OVEP_ENFORCE(blob_size != 0, "Error: Empty native blob: ", blob_name);
     ov::Coordinate begin{blob_offset};
     ov::Coordinate end{blob_offset + blob_size};
     container.tensor = ov::Tensor(mapped_bin_, begin, end);

@@ -135,7 +135,7 @@ struct session_options_wrapper : Ort::SessionOptions {
     }
 
     if (!load_config.empty()) {
-      options["load_config"] = serialize_config(load_config, device.name_);
+      options["load_config"] = serialize_config(load_config, device.provider_config_device_name());
     }
 
     OVEP_TESTS_LOG_DEBUG << "OrtSessionOptions::AppendExecutionProvider_V2: {";

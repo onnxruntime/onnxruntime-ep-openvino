@@ -55,6 +55,7 @@ OrtStatus* OvComputeInfoStateful::Init(OvComputeInitParams&& params, EpContextNo
       return Ort::Status("Unsupported EpContextType", ORT_INVALID_ARGUMENT).release();
   }
 
+  InitializeDeviceMemory(params);
   return StatefulPostCompileInit(params.ov_device,
                                  params.model_info.io_mapping,
                                  std::move(params.transformations),
@@ -85,6 +86,7 @@ OrtStatus* OvComputeInfoStateful::InitCommon(OvComputeInitParams&& params, T&& m
   }
 
   OVEP_RETURN_IF_ERROR(StatefulCompile(std::move(ov_model), params.ov_device, params.configs));
+  InitializeDeviceMemory(params);
   return StatefulPostCompileInit(params.ov_device,
                                  io_mapping,
                                  std::move(params.transformations),
@@ -209,7 +211,7 @@ OrtStatus* OvComputeInfoStateful::StatefulPostCompileInit(const OvDevice& ov_dev
     kvcache_reorder_enabled_ = true;
   }
 
-  _infer_request = std::make_unique<WrappedInferRequest>(std::move(compiled_model_.create_infer_request()));
+  _infer_request = std::make_unique<WrappedInferRequest>(compiled_model_.create_infer_request());
   if (!transformations.empty()) {
     transformations.InitializeInferRequest(_infer_request->ov());
   }
@@ -398,11 +400,17 @@ static inline void CacheTensor(ov::InferRequest infer_request, const std::string
   auto tensor = infer_request.get_tensor(tensor_name);
   OVEP_ENFORCE(tensor.get_element_type() == ov::element::from<T>(),
                "CacheTensor: unexpected element type for '", tensor_name, "'");
-  auto* pData = tensor.data<T>();
   const size_t old_size = cache.size();
   const size_t append_size = tensor.get_size();
+  if (append_size == 0) {
+    return;
+  }
+  OVEP_ENFORCE(append_size <= cache.max_size() - old_size, "CacheTensor: cache size overflow");
   cache.resize(old_size + append_size);
-  std::memcpy(cache.data() + old_size, pData, append_size * sizeof(T));
+
+  // Remote inputs require a device-to-host copy before chat history can read them.
+  ov::Tensor host_view(tensor.get_element_type(), tensor.get_shape(), cache.data() + old_size);
+  tensor.copy_to(host_view);
 }
 
 static inline void SetTensorFromCache(ov::InferRequest infer_request, const std::string& tensor_name,
@@ -615,7 +623,8 @@ OrtStatus* OvComputeInfoStateful::Compute(void* /*compute_state*/,
     _infer_request->SetTensor(input_info.name,
                               input_info.type,
                               input_shape,
-                              const_cast<void*>(tensor.GetTensorRawData()));
+                              const_cast<void*>(tensor.GetTensorRawData()),
+                              GetTensorRemoteContext(tensor));
   }
 
   // pre-inference
@@ -626,10 +635,12 @@ OrtStatus* OvComputeInfoStateful::Compute(void* /*compute_state*/,
     // transition is intentionally sticky because replacing the request would lose its KV state.
     stateful_output_mode_ = StatefulOutputMode::kUserBound;
     for (const auto& binding : user_output_bindings) {
+      Ort::UnownedValue output{binding.ort_value};
       _infer_request->SetTensor(binding.output_info->name,
                                 binding.output_info->type,
-                                binding.tensor.get_shape(),
-                                const_cast<void*>(binding.tensor.data()));
+                                ParameterShape(binding.ort_shape),
+                                output.GetTensorMutableRawData(),
+                                GetTensorRemoteContext(output));
     }
   }
 
@@ -662,15 +673,7 @@ OrtStatus* OvComputeInfoStateful::Compute(void* /*compute_state*/,
 
     auto output_shape = ParameterShape::ToOrtShape(ov_tensor.get_shape());
     auto ort_tensor = context.GetOutput(output_info.onnx_index, output_shape);
-    OVEP_RETURN_IF(ov_tensor.get_byte_size() != ort_tensor.GetTensorSizeInBytes(),
-                   ort_api,
-                   std::format("Output tensor size mismatch for {}", output_info.name).c_str());
-
-    if (ov_tensor.get_byte_size() != 0) {
-      std::memcpy(ort_tensor.GetTensorMutableRawData(),
-                  ov_tensor.data(),
-                  ov_tensor.get_byte_size());
-    }
+    OVEP_RETURN_IF_ERROR(CopyTensorToOrt(output_info.name, ov_tensor, ort_tensor));
   }
 
   return nullptr;

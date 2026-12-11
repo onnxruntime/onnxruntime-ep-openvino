@@ -527,37 +527,69 @@ class model_library {
                      0.95}}},
               .has_dynamic_shapes_ = false}},
 
-            // matmulnbits_external: tiny MatMulNBits with external B/scales/zero_points (bits=2, block_size=64, UINT8 B/zp, FLOAT scales; K=512/N=16). Exercises the
-            // weights-as-input transform on the frontend's MatMulNBits decomposition. Input/output are
-            // defined in code (ramp input, golden from ORT CPU); only the model + weights are on disk.
-            {"matmulnbits_external",
-             {.name_ = "matmulnbits_external",
-              .model_path_ = testdata / "matmulnbits_external.onnx",
-              .external_data_path_ = testdata / "matmulnbits_external.data",
+            // matmulnbits_reordered: B/scales/zero_points in the reordered [n_blocks_per_col][N][blob_size]
+            // layout (K=512/N=16/bits=4/block_size=64); exercises WAI promotion of scale/zero-point.
+            // Generated offline, outside any ORT session - neither CPU nor OpenVINO can serialize this
+            // through a session round trip. Golden output is the standard-layout model via ORT CPU.
+            {"matmulnbits_reordered",
+             {.name_ = "matmulnbits_reordered",
+              .model_path_ = testdata / "matmulnbits_reordered.onnx",
+              .external_data_path_ = testdata / "matmulnbits_reordered.data",
               .inputs_ = {{"input", {ramp_floats_to_bytes(512), element_type::float32}}},
               .outputs_ =
                   {{"output",
-                    {floats_to_bytes({1.431097f, 1.158935f, -1.552827f, 0.317955f, -2.460433f, -2.187771f,
-                                      1.413617f, -4.540843f, 0.387316f, -0.016576f, 1.334959f, 2.596107f,
-                                      -0.207024f, -0.583266f, -0.283409f, 2.125920f}),
+                    {floats_to_bytes({-124.173508f, -56.381943f, 155.216736f, 58.156265f, -18.762098f,
+                                      63.092304f, 105.830521f, -148.383591f, 77.256165f, -7.190911f,
+                                      19.666714f, 167.398956f, 93.915070f, 38.478161f, 206.671051f,
+                                      120.144691f}),
                      element_type::float32,
                      comparison_strategy::cosine_similarity,
                      0.99}}},
               .has_dynamic_shapes_ = false}},
 
-            // matmulnbits_unaligned: same as above but with n_blocks_per_col (9) not a multiple of the
-            // zero-point pack factor, so the frontend emits a Slice on the zero-point dequant path
-            // (K=544/block_size=64). Exercises the optional-Slice branch of the dequant exclusion matcher.
-            {"matmulnbits_unaligned",
-             {.name_ = "matmulnbits_unaligned",
-              .model_path_ = testdata / "matmulnbits_unaligned.onnx",
-              .external_data_path_ = testdata / "matmulnbits_unaligned.data",
+            // matmulnbits_mixed: standard-layout + reordered-layout MatMulNBits nodes sharing one scale.
+            // Structural fixture only (no golden output) - confirms a cross-layout shared scale stays
+            // constant.
+            {"matmulnbits_mixed",
+             {.name_ = "matmulnbits_mixed",
+              .model_path_ = testdata / "matmulnbits_mixed.onnx",
+              .external_data_path_ = testdata / "matmulnbits_mixed.data",
+              .inputs_ = {},
+              .outputs_ = {},
+              .has_dynamic_shapes_ = false}},
+
+            // matmulnbits_reordered_unaligned_k_packed_zp: synthetic weights (N=16, 9 blocks, bits=2),
+            // K=544 < 9*64=576 so the FE's trailing Slice fires, zero_points carried as packed uint8
+            // data (bits=2, 4 values/byte). Exercises reordered-layout WAI promotion with an unaligned
+            // K and packed zero-points.
+            {"matmulnbits_reordered_unaligned_k_packed_zp",
+             {.name_ = "matmulnbits_reordered_unaligned_k_packed_zp",
+              .model_path_ = testdata / "matmulnbits_reordered_unaligned_k_packed_zp.onnx",
+              .external_data_path_ = testdata / "matmulnbits_reordered_unaligned_k_packed_zp.data",
               .inputs_ = {{"input", {ramp_floats_to_bytes(544), element_type::float32}}},
               .outputs_ =
                   {{"output",
-                    {floats_to_bytes({-0.844751f, 0.537437f, -2.080402f, 4.456698f, -3.161492f, 5.855534f,
-                                      -0.101494f, -2.165379f, 0.529275f, -0.089314f, -3.217348f, -0.527825f,
-                                      -0.210679f, -0.360664f, -0.568940f, 2.270906f}),
+                    {floats_to_bytes({0.598382f, -0.581223f, -0.089401f, -0.517983f, 0.288646f, -0.525081f,
+                                      0.434085f, -1.472537f, 0.295456f, 0.662676f, -0.969713f, 0.831722f,
+                                      -1.120806f, -0.938977f, 0.145310f, -0.541460f}),
+                     element_type::float32,
+                     comparison_strategy::cosine_similarity,
+                     0.99}}},
+              .has_dynamic_shapes_ = false}},
+
+            // matmulnbits_reordered_no_zp: synthetic weights (N=16, 8 blocks, bits=2), zero_points
+            // input omitted entirely (optional per spec). Exercises reordered-layout WAI promotion
+            // with the scales-only input list.
+            {"matmulnbits_reordered_no_zp",
+             {.name_ = "matmulnbits_reordered_no_zp",
+              .model_path_ = testdata / "matmulnbits_reordered_no_zp.onnx",
+              .external_data_path_ = testdata / "matmulnbits_reordered_no_zp.data",
+              .inputs_ = {{"input", {ramp_floats_to_bytes(512), element_type::float32}}},
+              .outputs_ =
+                  {{"output",
+                    {floats_to_bytes({-1.527719f, -1.445178f, -2.065328f, -1.902746f, -1.435605f, -1.878289f,
+                                      -1.400011f, -1.547006f, -1.936831f, -1.878799f, -1.496608f, -1.646538f,
+                                      -1.778972f, -1.467840f, -2.173136f, -1.583856f}),
                      element_type::float32,
                      comparison_strategy::cosine_similarity,
                      0.99}}},

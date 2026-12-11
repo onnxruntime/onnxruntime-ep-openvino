@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ort_helper.h"
+#include "ep_registration.h"
 #include "test_paths.h"
 
 ///////////////////////////////////////////////////////////////////////
@@ -22,7 +23,7 @@ struct ort_abi_offline_compile_model
     fs::remove_all(ovep_tests::GetProcessTempDir());
     fs::create_directories(ovep_tests::GetProcessTempDir());
 
-    env_.RegisterExecutionProviderLibrary(registration_name_, default_abi_ep_library_path_.native().c_str());
+    ovep_tests::register_ep_library(env_, registration_name_, default_abi_ep_library_path_);
   }
 
   ///////////////////////////////////////////////////////////////////////

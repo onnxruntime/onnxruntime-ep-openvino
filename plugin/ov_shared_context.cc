@@ -6,6 +6,7 @@
 #include "ov_plugin_utils.h"
 
 #include <gsl/narrow>
+#include <system_error>
 
 #include "openvino/runtime/intel_npu/level_zero/level_zero.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
@@ -15,6 +16,13 @@
 namespace onnxruntime {
 namespace openvino_ep_plugin {
 namespace {
+
+size_t GetWeightsFileSize(const std::filesystem::path& filename) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(filename, ec);
+  OVEP_ENFORCE(!ec, "Error: Failed to get size of weight file at ", ToUtf8String(filename), ": ", ec.message());
+  return gsl::narrow<size_t>(size);
+}
 
 uint32_t GetCpuVaCacheline(const std::string& device_name) {
   static std::mutex mutex;
@@ -90,6 +98,23 @@ std::optional<ov::device::Type> TryGetDeviceType(const std::optional<ov::RemoteC
 
 }  // namespace
 
+void WeightFileManager::ClearCachedCpuMappings(
+    const std::filesystem::path& model_dir,
+    const std::unordered_set<std::filesystem::path>& locations) {
+  for (const auto& location : locations) {
+    const auto absolute_path = std::filesystem::absolute(model_dir / location);
+    std::shared_ptr<WeightsFile> file;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = files_.find(absolute_path);
+      OVEP_ENFORCE(it != files_.end() && it->second, "Error: Weight file is not registered: ",
+                   ToUtf8String(absolute_path));
+      file = it->second;
+    }
+    file->ReleaseCpuMapping();
+  }
+}
+
 SharedContext::SharedContext(const std::filesystem::path& bin_path)
     : bin_path_(bin_path),
       bin_manager_(bin_path_),
@@ -97,17 +122,24 @@ SharedContext::SharedContext(const std::filesystem::path& bin_path)
 
 // Weights file handling
 SharedContext::WeightsFile::WeightsFile(const std::filesystem::path& filename)
-    : file_path_(filename), file_size_(GetOrCreateCpuMappedTensor().get_byte_size()) {}
+    : file_path_(filename), file_size_(GetWeightsFileSize(filename)) {}
 
 ov::Tensor SharedContext::WeightsFile::GetOrCreateCpuMappedTensor() const {
   std::lock_guard<std::mutex> lock(mapped_tensor_mutex_);
   if (!mapped_tensor_) {
     auto tensor = ov::read_tensor_data(file_path_);
     OVEP_ENFORCE(tensor, "Error: Failed to memory map weight file at ", ToUtf8String(file_path_));
+    OVEP_ENFORCE(tensor.get_byte_size() == file_size_, "Error: Weight file at ", ToUtf8String(file_path_),
+                 " changed size after it was opened");
     mapped_tensor_.emplace(std::move(tensor));
   }
 
   return *mapped_tensor_;
+}
+
+void SharedContext::WeightsFile::ReleaseCpuMapping() {
+  std::lock_guard<std::mutex> lock(mapped_tensor_mutex_);
+  mapped_tensor_.reset();
 }
 
 const void* SharedContext::WeightsFile::TryGetOrCreateDeviceMapping(std::optional<ov::RemoteContext>& remote_context,
@@ -270,6 +302,7 @@ void SharedContext::SetSharedWeightsOnInferRequest(ov::InferRequest& ir, const s
   const std::string device_name = TryGetRemoteDeviceName(opt_remote_ctx);
 
   std::unique_lock<std::shared_mutex> ul(mutex_);
+  std::unordered_set<std::filesystem::path> copied_locations;
   for (const auto& input : compiled_model.inputs()) {
     const std::string tensor_name = *input.get_names().begin();
 
@@ -279,11 +312,22 @@ void SharedContext::SetSharedWeightsOnInferRequest(ov::InferRequest& ir, const s
 
     auto& tensor = value.device_tensors[device_name];
     if (!tensor) {
+      if (device_type == ov::device::Type::DISCRETE) {
+        copied_locations.insert(value.serialized.location);
+      }
       LoadTensorFromFile(value, model_dir, opt_remote_ctx, device_type, input.get_element_type(), input.get_shape(),
                          logger);
     }
 
     ir.set_tensor(tensor_name, *tensor);
+  }
+
+  // dGPU copies are complete. CPU and iGPU owners, if any, retain their own references to the map.
+  if (!copied_locations.empty()) {
+    weight_file_manager_->ClearCachedCpuMappings(model_dir, copied_locations);
+    ORT_CXX_LOGF(logger, ORT_LOGGING_LEVEL_INFO,
+                 "Released cached CPU mapping reference for %zu shared weight file(s) after copy to device '%s'.",
+                 copied_locations.size(), device_name.c_str());
   }
 }
 

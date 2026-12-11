@@ -88,5 +88,5 @@ TEST_P(ort_abi_io_size_validation, matching_input_runs) {
 INSTANTIATE_TEST_SUITE_P(
     ort_abi_io_size_validation,
     ort_abi_io_size_validation,
-    testing::Values(std::string("CPU"), std::string("GPU"), std::string("NPU")),
+    ortAbiSingleDeviceTestFixture::all_devices(),
     [](const testing::TestParamInfo<ort_abi_io_size_validation::ParamType>& info) { return info.param; });

@@ -36,6 +36,7 @@
 #include "transformations/ov_weights_as_input.h"
 #include "ov_custom_allocator.h"
 #include "ov_version.h"
+#include "ov_onnx_dump.h"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/runtime/properties.hpp"
 
@@ -144,7 +145,7 @@ OpenVINOEpPlugin::OpenVINOEpPlugin(const std::string& name,
       logger_(&logger),
       ov_device_(std::move(ov_device)),
       ov_core_(std::move(ov_core)),
-      shared_context_manager_(shared_context_manager_singleton::Get()),
+      ep_context_session_(options.ep_ctx_, logger_, shared_context_manager_singleton::Get()),
       onnx_fe_manager_(std::move(onnx_fe_manager)),
       options_(options),
       memory_infos_(std::move(memory_infos)) {
@@ -158,8 +159,9 @@ OpenVINOEpPlugin::OpenVINOEpPlugin(const std::string& name,
   OrtEp::SetDynamicOptions = OVEP_API_ENTRY(OpenVINOEpPlugin, SetDynamicOptions);
   OrtEp::GetCompiledModelCompatibilityInfo = OVEP_API_ENTRY(OpenVINOEpPlugin, GetCompiledModelCompatibilityInfo);
 
-  // Opt in to the v27 default-device callback whenever we have a host-accessible (or default)
-  // memory info registered. The default device now resolves to host-accessible memory.
+  // Opt in to the v27 default-device callback whenever this physical EP registered a memory
+  // device. Discrete GPUs register DEFAULT device memory; all other physical devices register
+  // HOST_ACCESSIBLE memory.
   // Meta-device factories leave all memory infos null and intentionally fall through to ORT's
   // legacy CPU default.
   if (!features::disable_device_specific_allocators.is_enabled()) {
@@ -173,14 +175,16 @@ OpenVINOEpPlugin::OpenVINOEpPlugin(const std::string& name,
   OrtVersionGate<25>(static_cast<OrtEp*>(this), [this](auto* ep) {
     ep->CreateProfiler = OVEP_API_ENTRY(OpenVINOEpPlugin, CreateProfiler);
   });
+  OrtVersionGate<31>(static_cast<OrtEp*>(this), [](auto* ep) {
+    ep->GetEpContextDataCallbackSupport = OVEP_API_ENTRY(OpenVINOEpPlugin, GetEpContextDataCallbackSupport);
+  });
   OrtVersionGate<29>(static_cast<OrtEp*>(this), [this](auto* ep) {
     ep->GetWeightlessSupport = OVEP_API_ENTRY(OpenVINOEpPlugin, GetWeightlessSupport);
   });
 }
 
 OrtStatus* OpenVINOEpPlugin::GetDefaultMemoryDevice(const OrtMemoryDevice** device) const {
-  // The default device resolves to host-accessible memory when no device-typed DEFAULT info is
-  // registered (the common case now). cpu_input_ and cpu_output_ point at the same HOST_ACCESSIBLE info.
+  OVEP_RETURN_IF(!device, ort_api, "default memory device output cannot be null");
   Ort::ConstMemoryInfo mem_info =
       memory_infos_.default_ != nullptr ? memory_infos_.default_ : memory_infos_.cpu_output_;
   *device = ep_api.MemoryInfo_GetMemoryDevice(mem_info);
@@ -206,15 +210,31 @@ OrtStatus* OpenVINOEpPlugin::GetWeightlessSupport(OrtWeightlessSupport* support)
   return nullptr;
 }
 
+#if ORT_API_VERSION >= 31
+OrtStatus* OpenVINOEpPlugin::GetEpContextDataCallbackSupport(uint32_t* supported_flags) const {
+  OVEP_RETURN_STATUS_IF(supported_flags == nullptr, ORT_INVALID_ARGUMENT, "Callback support output is null.");
+  *supported_flags = ov_device_.IsMetaDevice()
+                         ? static_cast<uint32_t>(OrtEpContextDataCallbackSupportFlags_NONE)
+                         : static_cast<uint32_t>(OrtEpContextDataCallbackSupportFlags_READ) |
+                               static_cast<uint32_t>(OrtEpContextDataCallbackSupportFlags_WRITE);
+  return nullptr;
+}
+#endif
+
 OpenVINOEpPlugin::~OpenVINOEpPlugin() = default;
 
-std::shared_ptr<OVRTAllocator> OpenVINOEpPlugin::GetOrCreateEpCtxAllocator() const {
-  if (memory_infos_.cpu_input_ == nullptr) {
-    return nullptr;
-  }
+std::shared_ptr<OrtAllocator> OpenVINOEpPlugin::GetOrCreateEpCtxAllocator() const {
   std::lock_guard lock(ep_ctx_allocator_mutex_);
   if (!ep_ctx_allocator_) {
-    ep_ctx_allocator_ = std::make_shared<OVRTAllocator>(*ov_core_, *memory_infos_.cpu_input_, ov_device_, logger_);
+    if (memory_infos_.cpu_input_ != nullptr) {
+      ep_ctx_allocator_ = std::make_shared<OVRTAllocator>(*ov_core_, *memory_infos_.cpu_input_, ov_device_, logger_);
+    } else {
+      OrtAllocator* allocator = nullptr;
+      Ort::ThrowOnError(ort_api.GetAllocatorWithDefaultOptions(&allocator));
+      OVEP_ENFORCE(allocator != nullptr, "EPContext allocator is null.");
+      // ORT owns the default allocator; only callback buffers are freed through it.
+      ep_ctx_allocator_ = std::shared_ptr<OrtAllocator>(allocator, [](OrtAllocator*) {});
+    }
   }
   return ep_ctx_allocator_;
 }
@@ -263,103 +283,6 @@ const char* OpenVINOEpPlugin::GetCompiledModelCompatibilityInfo(const OrtGraph* 
 
   ORT_CXX_LOGF(logger_, ORT_LOGGING_LEVEL_INFO, "compatibility_info='%s'", cached_compatibility_info_.c_str());
   return cached_compatibility_info_.c_str();
-}
-
-OrtStatus* OpenVINOEpPlugin::InitializeSharedContext(const OrtGraph* ort_graph) {
-  OVEP_TRACE(logger_);
-
-  ModelFilePaths paths;
-  OVEP_RETURN_IF_ERROR(GetFilePaths(ort_graph, paths));
-  bool expected_to_be_initalized = false;
-
-  // Create any shared contexts from native ep context nodes.
-  Ort::ConstGraph graph{ort_graph};
-  for (const auto& node : graph.GetNodes()) {
-    bool is_ep_context = EpContextNode::IsEpContextNode(node);
-    if (!is_ep_context) {
-      continue;
-    }
-
-    EpContextNode ep_context(node, paths.output_model_path, paths.model_path);
-    if (IsOvEpContextNode(ep_context) &&
-        ep_context.private_fields_.type == EpContextNode::EpContextType::Native) {
-      expected_to_be_initalized = true;
-      if (ep_context.embed_mode) {
-        if (ep_context.main_context) {
-          OVEP_RETURN_STATUS_IF(shared_context_ != nullptr, ORT_INVALID_GRAPH,
-                                "Multiple embedded native EPContext main contexts are not supported.");
-          {
-            // Each EP instance needs its own SharedContext in embed mode.
-            // The blob data is stored inline in BinManager::embedded_string_;
-            // sharing one context across sessions causes an access violation
-            // when a later Deserialize() overwrites the buffer that earlier
-            // sessions' compiled models still reference.
-            // Since we don't allow embed_mode with ep context sharing, it's safe
-            // to create unique shared context for each ep context node.
-            OVEP_TRACE(logger_, "Creating new SharedContext for embed mode");
-            shared_context_ = std::make_shared<SharedContext>();
-          }
-          {
-            OVEP_TRACE(logger_, "SharedContext::Deserialize(embed_data)");
-            // Move the embed-mode bytes into a shared_ptr<string> owner; the OwnedBuffer
-            // view points into that owner so no extra copy lands in BinManager.
-            auto owner = std::make_shared<std::string>(std::move(ep_context.ep_cache_context));
-            OwnedBuffer buffer{
-                .data = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(owner->data()), owner->size()),
-                .owner = std::shared_ptr<void>(owner, owner.get()),
-            };
-            shared_context_->Deserialize(std::move(buffer));
-            break;  // Embed-mode contexts should not have additional blobs, so we can stop after the first one.
-          }
-        }
-      } else {
-        const auto bin_path = ep_context.GetEpContextPath();
-        if (ep_ctx_read_fn_) {
-          // `bin_path` is a host-chosen key, not a file on disk, and distinct models can collide
-          // on it. Use a private SharedContext so the path-keyed cache can't hand this session a
-          // different model's already-deserialized context; the read callback self-delivers our
-          // full blob anyway.
-          OVEP_TRACE(logger_, "SharedContext::Deserialize(via EPContext read callback)");
-          shared_context_ = std::make_shared<SharedContext>(bin_path);
-          const std::string file_name = ToUtf8String(bin_path.filename());
-          // Throws on host callback failure; hand the allocator-owned memory directly to
-          // SharedContext so the bin manager can build a non-owning ov::Tensor view over these
-          // bytes without an extra copy.
-          OwnedBuffer buffer = ep_ctx_read_fn_(file_name);
-          OVEP_RETURN_IF(buffer.data.empty(), ort_api,
-                         std::format("EPContext read callback returned an empty buffer for '{}'", file_name).c_str());
-          shared_context_->Deserialize(std::move(buffer));
-        } else {
-          OVEP_TRACE(logger_, "SharedContextManager::GetOrCreateSharedContext(path=%s)", ToUtf8String(bin_path).c_str());
-          shared_context_ = shared_context_manager_->GetOrCreateSharedContext(bin_path);
-          OVEP_TRACE(logger_, "SharedContext::Deserialize()");
-          shared_context_->Deserialize();
-        }
-        break;  // Stop after the first native EP context node since they should all point to the same shared context.
-      }
-    }
-  }
-
-  OVEP_ENFORCE(!expected_to_be_initalized || shared_context_, "Did not find binary information in ep context nodes.");
-
-  // No ep context nodes found - create a shared context that can hold native blobs or shared weights.
-  if (!shared_context_) {
-    const auto bin_path = BinManager::GetBinPathForModel(paths.output_model_path);
-    if (options_.ep_ctx_.enable_ && options_.ep_ctx_.share_) {
-      // We're creating a shared ep context model set: get or create the active context.
-      OVEP_TRACE(logger_, "SharedContextManager::GetOrCreateActiveSharedContext(bin_path=%s)", ToUtf8String(bin_path).c_str());
-      shared_context_ = shared_context_manager_->GetOrCreateActiveSharedContext(bin_path);
-    } else if (options_.ep_ctx_.share_) {
-      OVEP_TRACE(logger_, "SharedContextManager::GetOrCreateSharedContext(bin_path=%s)", ToUtf8String(bin_path).c_str());
-      shared_context_ = shared_context_manager_->GetOrCreateSharedContext(bin_path);
-    } else {
-      // Keep generated blobs out of the path cache used to deserialize EPContext models.
-      OVEP_TRACE(logger_, "Creating new SharedContext(bin_path=%s)", ToUtf8String(bin_path).c_str());
-      shared_context_ = std::make_shared<SharedContext>(bin_path);
-    }
-  }
-
-  return nullptr;
 }
 
 // Checks that a node and all nodes within its subgraphs (If/Loop/Scan) are supported.
@@ -476,7 +399,7 @@ struct OpenVINOEpPlugin::ModelInitializerInfo {
 using ModelInitializerInfo = OpenVINOEpPlugin::ModelInitializerInfo;
 
 static void AddSharableWeights(const ModelInitializerInfo& model_info,
-                               std::shared_ptr<SharedContext>& shared_context) {
+                               const std::shared_ptr<SharedContext>& shared_context) {
   OVEP_ENFORCE(shared_context != nullptr, "Shared context is null when adding sharable weights.");
 
   for (const auto& [name, init_info] : model_info.initializers_) {
@@ -487,7 +410,8 @@ static void AddSharableWeights(const ModelInitializerInfo& model_info,
   }
 }
 
-TransformationPipeline OpenVINOEpPlugin::BuildTransformationPipeline(const ModelFilePaths& paths, const std::string& dump_prefix) {
+TransformationPipeline OpenVINOEpPlugin::BuildTransformationPipeline(const ModelFilePaths& paths, const std::string& dump_prefix,
+                                                                     Ort::ConstGraph graph) {
   OVEP_TRACE(logger_);
 
   TransformationPipeline transformations;
@@ -513,14 +437,17 @@ TransformationPipeline OpenVINOEpPlugin::BuildTransformationPipeline(const Model
         });
   }
 
-  if (options_.ep_ctx_.share_ && shared_context_) {
+  if (options_.ep_ctx_.share_ && ep_context_session_.GetSharedContext()) {
     transformations.emplace_back(
         "shared_weights",
         /* transformation function */
-        [&](std::shared_ptr<ov::Model>& model) { return weights_as_inputs::TransformSharedWeightsToInputs(model, *shared_context_); },
+        // The borrowed graph is used synchronously during Compile; only request initializers run later.
+        [this, graph](std::shared_ptr<ov::Model>& model) {
+          return weights_as_inputs::TransformSharedWeightsToInputs(model, *ep_context_session_.GetSharedContext(), graph);
+        },
         /* optional initializer */
         [&, model_dir](ov::InferRequest& ir) {
-          shared_context_->SetSharedWeightsOnInferRequest(ir, model_dir, logger_);
+          ep_context_session_.GetSharedContext()->SetSharedWeightsOnInferRequest(ir, model_dir, logger_);
         });
   }
 
@@ -599,12 +526,12 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
   // This counter exists only to keep the blob name consistent with legacy ep.
   static std::atomic<size_t> s_op_counter = 0;
   size_t op_count = ++s_op_counter;
-  bool compiled = false;
-
-  std::function<OrtStatus*()> embed_mode_shared_context_serializer;
+  ep_context_session_.BeginCompile();
 
   for (size_t i = 0; i < count; ++i) {
-    OVEP_RETURN_IF_ERROR(InitializeSharedContext(graphs[i]));
+    ModelFilePaths paths;
+    OVEP_RETURN_IF_ERROR(GetFilePaths(graphs[i], paths));
+    OVEP_RETURN_IF_ERROR(ep_context_session_.InitializeGraph(graphs[i], paths));
   }
 
   // Process all graphs
@@ -633,51 +560,7 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
                                                      op_count,
                                                      i);
 
-    auto try_export_ep_context = [&](OvComputeInfo& ov_compute, OnnxIOMapping&& io_mapping) -> OrtStatus* {
-      if (!options_.ep_ctx_.enable_) {
-        return nullptr;
-      }
-
-      EpContextNode node;
-      node.embed_mode = options_.ep_ctx_.embed_ ? 1u : 0u;
-      node.partition_name = output_node_name;
-
-      node.private_fields_.epctx_dir = output_model_path.parent_path();
-      node.private_fields_.node_name = ort_fused_node.GetName();
-
-      node.ep_sdk_version = to_string(OpenVINOVersion::GetBuiltVersion());
-      node.source = OpenVINOEpPlugin::provider_name_;
-      node.onnx_model_filename = ToUtf8String(model_path.filename());
-
-      auto&& compiled_model = ov_compute.GetCompiledModel();
-      if (node.embed_mode) {
-        shared_context_->AddNativeBlob(node.partition_name, compiled_model);
-        if (!embed_mode_shared_context_serializer) {
-          // Setup a deferred serializer for the first node which will be called after all nodes are compiled.
-          embed_mode_shared_context_serializer = [node = std::move(node), io_mapping = std::move(io_mapping), this, &compiled, &ep_context_nodes, i]() mutable -> OrtStatus* {
-            std::stringstream ss;
-            if (compiled) {
-              shared_context_->Serialize(ss);
-            }
-            node.main_context = 1;
-            node.ep_cache_context = std::move(ss).str();
-            ep_context_nodes[i] = node.CreateNode(io_mapping).release();
-            return nullptr;
-          };
-          return nullptr;  // Defer serialization/node creation
-        }
-        node.main_context = 0;
-        ep_context_nodes[i] = node.CreateNode(io_mapping).release();
-      } else {
-        node.main_context = 1;
-        node.ep_cache_context = ToUtf8String(shared_context_->GetBinPath().filename());
-        shared_context_->AddNativeBlob(node.partition_name, compiled_model);
-        ep_context_nodes[i] = node.CreateNode(io_mapping).release();
-      }
-      return nullptr;
-    };
-
-    auto build_init_params = [&](const OvDevice& device) {
+    auto build_init_params = [&](const OvDevice& device, Ort::ConstGraph source_graph) {
       auto configs = options_.provider_options_.GetDeviceConfig(device);
       if (ov_profiling_enabled_) {
         configs[ov::enable_profiling.name()] = true;
@@ -698,10 +581,11 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
           .ov_device = device,
           .configs = std::move(configs),
           .model_info = model_info,
-          .transformations = BuildTransformationPipeline(paths, output_node_name),
+          .transformations = BuildTransformationPipeline(paths, output_node_name, source_graph),
           .onnx_fe_manager = onnx_fe_manager_,
           .weightless_source = std::move(weightless_source),
-          .shared_context = options_.ep_ctx_.share_ ? shared_context_ : nullptr,
+          .shared_context = options_.ep_ctx_.share_ ? ep_context_session_.GetSharedContext() : nullptr,
+          .enable_device_memory = memory_infos_.default_ != nullptr,
           .reuse_const_data = reuse_const_data};
     };
 
@@ -710,20 +594,41 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
       bool is_ep_context = EpContextNode::IsEpContextNode(nodes[0]);
       if (is_ep_context) {
         // Running an EP context model
-        EpContextNode ep_context_node(nodes[0], output_model_path, model_path);
+        auto ep_context_node = ep_context_session_.ResolveNode(nodes[0], paths);
 
         const bool is_native_ep_context = ep_context_node.private_fields_.type == EpContextNode::EpContextType::Native;
-        ep_context_node.private_fields_.shared_context = shared_context_;
 
-        OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_), std::move(ep_context_node)));
-        OVEP_RETURN_IF_ERROR(try_export_ep_context(*ov_compute, std::move(io_mapping)));
-        compiled |= !is_native_ep_context;
+        // OVIR has no original ONNX operator identities; retain its generic WAI policy.
+        const auto source_graph = ep_context_node.private_fields_.type == EpContextNode::EpContextType::OV_IR
+                                      ? Ort::ConstGraph{nullptr}
+                                      : ort_graph;
+        OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_, source_graph), std::move(ep_context_node)));
+        ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths},
+                                              std::move(io_mapping.input_names), std::move(io_mapping.output_names),
+                                              ov_compute->GetCompiledModel(), !is_native_ep_context);
         node_compute_infos[i] = ov_compute.release();
         continue;
       }
     }
 
     // Compiling a regular model
+    // Dump before OV conversion so the ONNX file exists even when conversion or compilation fails.
+    if (options_.debug_enabled_ || IsDumpSubgraphsEnabled(options_)) {
+      // Discarded when disabled, so builds without protobuf need no DumpGraphAsOnnx definition.
+      if constexpr (kOnnxDumpEnabled) {
+        const std::filesystem::path dump_dir = GetDumpDirectory(options_, output_model_path);
+        OVEP_RETURN_IF_ERROR(EnsureDumpDirectoryExists(dump_dir));
+        try {
+          DumpGraphAsOnnx(ort_graph, dump_dir / PathFromUtf8(output_node_name + ".onnx"));
+        } catch (const std::exception& e) {
+          ORT_CXX_LOGF(logger_, ORT_LOGGING_LEVEL_WARNING, "Skipping ONNX subgraph dump: %s", e.what());
+        }
+      } else {
+        ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_INFO,
+                    "ONNX subgraph dump is not included in this build.");
+      }
+    }
+
     ModelInitializerInfo model_initializer_info;
     OVEP_RETURN_IF_ERROR(model_initializer_info.Init(ort_graph));
     model_info.has_external_weights = !model_initializer_info.initializers_.empty();
@@ -737,16 +642,17 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
 
     // Record the external weights file in the bin
     if (options_.ep_ctx_.enable_ && options_.ep_ctx_.weightless_) {
-      shared_context_->SetWeightsFile(model_initializer_info.initializers_.begin()->second.external_file_path);
+      ep_context_session_.SetWeightsFile(model_initializer_info.initializers_.begin()->second.external_file_path);
     }
 
     if (options_.ep_ctx_.share_) {
-      AddSharableWeights(model_initializer_info, shared_context_);
+      AddSharableWeights(model_initializer_info, ep_context_session_.GetSharedContext());
     }
 
-    OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_), ort_graph));
-    compiled = true;
-    OVEP_RETURN_IF_ERROR(try_export_ep_context(*ov_compute, std::move(io_mapping)));
+    OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_, ort_graph), ort_graph));
+    ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths},
+                                          std::move(io_mapping.input_names), std::move(io_mapping.output_names),
+                                          ov_compute->GetCompiledModel(), true);
 
     node_compute_infos[i] = ov_compute.release();
   }
@@ -756,38 +662,7 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
     computes_.insert(static_cast<OvComputeInfo*>(node_compute_infos[i]));
   }
 
-  if (options_.ep_ctx_.enable_ && compiled) {
-    if (embed_mode_shared_context_serializer) {
-      // Embed mode: blob is embedded in the ONNX model itself; write callback does not apply.
-      OVEP_RETURN_IF_ERROR(embed_mode_shared_context_serializer());
-    } else {
-      const bool finalize = options_.ep_ctx_.stop_ || !options_.ep_ctx_.share_;
-      if (ep_ctx_write_fn_) {
-        if (finalize) {
-          std::string blob = shared_context_->SerializeToString();
-          const std::string file_name = ToUtf8String(shared_context_->GetBinPath().filename());
-          // Throws on host callback failure.
-          ep_ctx_write_fn_(file_name, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(blob.data()), blob.size()));
-        } else {
-          // share=true, stop=false: blob is still accumulating; write is deferred to the stop
-          // session. If the stop session runs without ep_ctx_write_fn_ set, the blob will be
-          // written to disk instead via Serialize() — or silently lost if the path is unset.
-          ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
-                      "EPContext write callback deferred: sharing session, waiting for stop session to write blob");
-        }
-      } else {
-        if (options_.ep_ctx_.stop_ && !shared_context_->GetBinPath().empty()) {
-          ORT_CXX_LOGF(logger_, ORT_LOGGING_LEVEL_VERBOSE,
-                       "EPContext stop session: writing blob to disk (no write callback registered): %s",
-                       ToUtf8String(shared_context_->GetBinPath()).c_str());
-        }
-        shared_context_->Serialize();
-      }
-    }
-    if (options_.ep_ctx_.stop_) {
-      shared_context_manager_->ClearActiveSharedContext();
-    }
-  }
+  OVEP_RETURN_IF_ERROR(ep_context_session_.FinishCompile(ep_context_nodes));
 
   return nullptr;
 }

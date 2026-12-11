@@ -66,6 +66,7 @@ EpContextSessionConfig OpenVINOEpPluginOptions::ParseEpContextOptions(Ort::Const
       .share_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionShareEpContexts, false),
       .stop_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionStopShareEpContexts, false),
       .path_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionEpContextFilePath, std::filesystem::path{}),
+      .external_initializers_dir_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionsModelExternalInitializersFileFolderPath, std::filesystem::path{}),
       .weightless_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionEpEnableWeightless, false),
       .source_model_path_ = GetSessionConfigEntryOrDefault(session_options, kOrtSessionOptionEpContextSourceModelPath, std::filesystem::path{}),
       .source_model_buffer_ = GetWeightlessSourceModelBuffer(session_options),

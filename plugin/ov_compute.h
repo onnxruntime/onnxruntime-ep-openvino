@@ -22,8 +22,10 @@
 #include "ov_provider.h"
 #include "ov_onnx_delegate.h"
 #include "ov_device.h"
+#include "ov_tensor_view.h"
 
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/remote_context.hpp"
 
 namespace onnxruntime {
 namespace openvino_ep_plugin {
@@ -32,8 +34,9 @@ using string_index_map_t = std::unordered_map<std::string, uint32_t>;
 
 class WrappedInferRequest {
   struct ov_tensor_data_t {
-    std::unique_ptr<ov::Tensor> tensor_ptr;
+    ov::Tensor tensor;
     const void* ort_ptr{nullptr};
+    bool is_device_memory{false};
   };
 
  protected:
@@ -42,22 +45,26 @@ class WrappedInferRequest {
 
  public:
   // Set tensor call infer req tensor if ort_ptr differs from last set ptr.
-  void SetTensor(const std::string& name, const ov::element::Type& type, const ov::Shape& shape, void* ort_ptr) {
+  void SetTensor(const std::string& name,
+                 const ov::element::Type& type,
+                 const ov::Shape& shape,
+                 void* ort_ptr,
+                 std::optional<ov::RemoteContext> remote_context = std::nullopt) {
+    const bool is_device_memory = remote_context.has_value();
     auto& cached_binding = bindings_cache_[name];
     if (cached_binding.ort_ptr != ort_ptr ||
-        !cached_binding.tensor_ptr ||
-        cached_binding.tensor_ptr->get_shape() != shape) {
-      cached_binding.tensor_ptr.reset();
-      auto ov_tensor = std::make_unique<ov::Tensor>(type, shape, ort_ptr);
-      ov_inf_req_.set_tensor(name, *ov_tensor);
-      cached_binding = {std::move(ov_tensor), ort_ptr};
+        !cached_binding.tensor ||
+        cached_binding.tensor.get_shape() != shape ||
+        cached_binding.is_device_memory != is_device_memory) {
+      auto ov_tensor = openvino_ep_plugin::CreateTensorView(type, shape, ort_ptr, std::move(remote_context));
+      ov_inf_req_.set_tensor(name, ov_tensor);
+      cached_binding = {std::move(ov_tensor), ort_ptr, is_device_memory};
     }
   }
 
   void Infer() { ov_inf_req_.infer(); }
   ov::InferRequest& ov() { return ov_inf_req_; }
   explicit WrappedInferRequest(ov::InferRequest&& obj) : ov_inf_req_(std::move(obj)) {}
-  // virtual void RewindKVCache(size_t index) {}
 };
 
 class InferRequestPool {
@@ -78,7 +85,10 @@ class InferRequestPool {
     friend class InferRequestPool;
   };
 
-  InferRequestPool(ov::CompiledModel& model, size_t initial_size, std::function<void(OVInferRequestPtr&)> initializer) : compile_model_(model), initializer_(std::move(initializer)) {
+  InferRequestPool(ov::CompiledModel& model,
+                   size_t initial_size,
+                   std::function<void(OVInferRequestPtr&)> initializer)
+      : compile_model_(model), initializer_(std::move(initializer)) {
     for (size_t id = 0; id < initial_size; id++) {
       infer_requests_.emplace_back(createInferRequest());
     }
@@ -112,7 +122,7 @@ class InferRequestPool {
   }
 
   OVInferRequestPtr createInferRequest() {
-    auto infer_request = std::make_unique<WrappedInferRequest>(std::move(compile_model_.create_infer_request()));
+    auto infer_request = std::make_unique<WrappedInferRequest>(compile_model_.create_infer_request());
     initializer_(infer_request);
     return infer_request;
   }
@@ -252,7 +262,6 @@ struct UserOutputBinding {
   const ParameterInfo* output_info{};
   OrtValue* ort_value{};
   std::vector<int64_t> ort_shape;
-  ov::Tensor tensor;
 };
 
 struct SessionContext {
@@ -401,6 +410,7 @@ struct OvComputeInitParams {
   std::shared_ptr<ov::frontend::FrontEndManager> onnx_fe_manager;
   WeightlessSourceModel weightless_source{};
   std::shared_ptr<SharedContext> shared_context;
+  bool enable_device_memory{false};
   bool reuse_const_data{false};
 };
 
@@ -432,6 +442,13 @@ struct OvComputeInfo : OrtNodeComputeInfo {
   Ort::Logger GetLogger() const { return logger_; }
 
  protected:
+  void InitializeDeviceMemory(const OvComputeInitParams& params);
+  std::optional<ov::RemoteContext> GetTensorRemoteContext(const OrtValue* value) const;
+
+  OrtStatus* CopyTensorToOrt(const std::string& output_name,
+                             const ov::Tensor& ov_tensor,
+                             Ort::UnownedValue& ort_tensor) const;
+
   OrtStatus* ImportNativeEpContext(const OvComputeInitParams& params, EpContextNode&& ep_context_node);
 
   OrtStatus* AddWeightlessImportConfigs(const OvComputeInitParams& params,
@@ -499,6 +516,7 @@ struct OvComputeInfo : OrtNodeComputeInfo {
   std::function<void(InferRequestPool::OVInferRequestPtr&)> infer_request_initializer_;
   mutable std::mutex user_output_pool_mutex_;
   std::unique_ptr<OnnxToOvNetworkBindings> onnx_to_ov_bindings_;
+  std::optional<ov::RemoteContext> remote_context_;
   Ort::Logger logger_;
 };
 }  // namespace openvino_ep_plugin

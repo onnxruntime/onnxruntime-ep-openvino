@@ -82,8 +82,8 @@ INSTANTIATE_TEST_SUITE_P(
     ort_abi_compilation_failure,
     ort_abi_error_code_epcontext_invalid_import,
     testing::Combine(
-        testing::Values("CPU", "GPU", "NPU"),                   // generate_device
-        testing::Values("CPU", "GPU", "NPU"),                   // import_device
+        ortAbiSingleDeviceTestFixture::all_devices(),           // generate_device
+        ortAbiSingleDeviceTestFixture::all_devices(),           // import_device
         testing::Values(embed_mode_t::on, embed_mode_t::off)),  // embed_mode
     [](const testing::TestParamInfo<ort_abi_error_code_epcontext_invalid_import::ParamType>& info) {
       return std::get<0>(info.param) + "_to_" + std::get<1>(info.param) + "_embed_" +
