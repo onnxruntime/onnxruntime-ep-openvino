@@ -9,6 +9,7 @@
 #include "onnxruntime/onnxruntime_session_options_config_keys.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <optional>
 #include <format>
@@ -147,12 +148,37 @@ void OpenVINOEpPluginOptions::ParseProviderOptions(const Ort::Logger& logger, Or
                                       "'. Valid values are: 'true', 'false', '1', '0'";
         ORT_CXX_API_THROW(error_msg, ORT_INVALID_ARGUMENT);
       }
+    } else if (key == "hint_enable_npu_mla") {
+      if (auto bool_val = parse_bool(value)) {
+        provider_options_.hint_enable_npu_mla_ = *bool_val;
+      } else {
+        const std::string error_msg = "Invalid boolean value '" + value + "' for option '" + key +
+                                      "'. Valid values are: 'true', 'false', '1', '0'";
+        ORT_CXX_API_THROW(error_msg, ORT_INVALID_ARGUMENT);
+      }
     } else if (key == "dump_subgraphs") {
       // dump_subgraphs expects a dump output path.
       provider_options_.dump_subgraphs_path_ = PathFromUtf8(value);
     } else if (key == "load_config") {
       // Parse load_config using the plugin-specific utility function
       ParsePluginLoadConfigOption(logger, value, provider_options_.load_config_);
+      static constexpr std::array<const char*, 7> kValidatedNpuwBoolKeys = {
+          "NPU_USE_NPUW", "NPUW_GQA", "NPUW_LLM", "NPUW_FLUX2",
+          "NPUW_VISION_MERGER", "NPUW_PA", "NPUW_KOKORO"};
+      for (const auto& [device_key, device_cfg] : provider_options_.load_config_) {
+        for (const char* prop_key : kValidatedNpuwBoolKeys) {
+          if (const auto it = device_cfg.find(prop_key); it != device_cfg.end()) {
+            try {
+              (void)it->second.as<bool>();
+            } catch (const ov::Exception& ex) {
+              ORT_CXX_API_THROW(
+                  std::format("Invalid boolean value for '{}' under device '{}' in load_config: {}",
+                              prop_key, device_key, ex.what()),
+                  ORT_INVALID_ARGUMENT);
+            }
+          }
+        }
+      }
     } else if (key == "reshape_input") {
       // Parse reshape_input option using the plugin-specific utility function
       ParsePluginReshapeInputOption(value, provider_options_.reshape_input_);

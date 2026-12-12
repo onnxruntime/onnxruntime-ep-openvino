@@ -309,6 +309,18 @@ The plugin claims the ONNX ops it can map to OpenVINO (plus selected `com.micros
 `org.openvinotoolkit` ops); anything else stays on the CPU EP, so unsupported ops cost performance,
 not correctness.
 
+- `com.microsoft::MultiHeadLatentAttention` is supported on CPU and GPU when built against
+  OpenVINO 2027.0+. On direct `NPU` targets, NPUW MLA compilation additionally requires an OpenVINO
+  build with NPUW MLA support (companion OpenVINO PR #41010) and explicit opt-in via
+  `hint_enable_npu_mla=1` alongside compatible stateless NPUW dispatch (`NPU_USE_NPUW=YES` in
+  `load_config`, `enable_causallm=false`, `NPUW_GQA` not set to `NO`, no incompatible NPUW frontend
+  such as `NPUW_LLM=YES`, `NPUW_PA=YES`, `NPUW_FLUX2=YES`, `NPUW_VISION_MERGER=YES`, or
+  `NPUW_KOKORO=YES`, and rank-3 `query` with static positive batch and sequence length, or pinned
+  via `reshape_input`); `AUTO` meta-devices that include `NPU` leave it unclaimed. Executing models
+  containing `MultiHeadLatentAttention` requires an ONNX Runtime 1.33+ runtime that registers the
+  contrib op schema (while the plugin itself remains compatible with the ORT 1.30+ build / 1.23+
+  runtime ABI).
+
 Per-operator, per-opset results: [ONNX Backend Scoreboard — onnxruntime-openvino](https://onnx.ai/backend-scoreboard/onnxruntime-openvino_details_stable.html).
 
 ---
