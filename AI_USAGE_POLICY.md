@@ -1,13 +1,23 @@
 # AI Usage Policy
 
+**Intel® OpenVINO™ Execution Provider (EP) plugin**
+
+![Policy](https://img.shields.io/badge/policy-AI%20usage-blue)
+![Disclosure](https://img.shields.io/badge/disclosure-required%20for%20significant%20AI%20help-orange)
+
+[Contributing Guidelines](./CONTRIBUTING.md) · [PR Guidelines](./CONTRIBUTING_PR.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
+
+---
+
 ## Purpose
 
 Intel® OpenVINO™ Execution Provider (EP) plugin welcomes responsible use of AI tools in open-source collaboration.
 This policy exists to protect maintainer time, keep review quality high, and
 ensure long-term maintainability of the project.
 
-The key principle is simple: **contributions are evaluated by quality,
-accountability, and maintainability, not by tool choice alone**.
+> [!IMPORTANT]
+> The key principle is simple: **contributions are evaluated by quality,
+> accountability, and maintainability, not by tool choice alone**.
 
 ## Scope
 
@@ -33,14 +43,14 @@ All AI-assisted output must still meet Intel® OpenVINO™ Execution Provider (E
 
 If you use AI in any meaningful way, you must:
 
-1. **Understand your submission end-to-end** and be ready to explain design and
-   implementation decisions.
-2. **Verify correctness yourself** (build, tests, behavior, and edge cases).
-3. **Take full responsibility for every line submitted**, regardless of how it
-   was drafted.
-4. **Disclose significant AI assistance** in the PR description.
+|  #  | You must…                                                                                              |
+| :-: | ------------------------------------------------------------------------------------------------------ |
+|  1  | **Understand your submission end-to-end** and be ready to explain design and implementation decisions. |
+|  2  | **Verify correctness yourself** (build, tests, behavior, and edge cases).                              |
+|  3  | **Take full responsibility for every line submitted**, regardless of how it was drafted.               |
+|  4  | **Disclose significant AI assistance** in the PR description.                                          |
 
-Suggested disclosure format:
+### Suggested disclosure format
 
 ```text
 AI assistance used: <no | yes>
@@ -50,16 +60,14 @@ Human validation performed: <build/tests/manual checks>
 
 ## Not Acceptable
 
-The following are not acceptable and may lead to immediate closure of the
-contribution:
+> [!CAUTION]
+> The following are not acceptable and may lead to immediate closure of the
+> contribution:
 
 - Submitting code you cannot explain or maintain
-- Large, low-context, or low-quality AI-generated changes without thorough
-  human validation
-- Using AI-generated responses in place of direct, human-to-human communication
-  during review
-- Auto-generated issues/discussions that do not describe reproducible,
-  first-hand observations
+- Large, low-context, or low-quality AI-generated changes without thorough human validation
+- Using AI-generated responses in place of direct, human-to-human communication during review
+- Auto-generated issues/discussions that do not describe reproducible, first-hand observations
 - Fabricated citations, benchmarks, bug reports, or security claims
 
 ## Review and Enforcement
@@ -71,8 +79,9 @@ Maintainers may:
 - Deprioritize or decline review when quality or ownership is unclear
 - Close contributions that do not follow this policy or project guidelines
 
-This policy is not based on AI detection. Enforcement is based on observed
-contribution quality, reviewer confidence, and adherence to project rules.
+> [!NOTE]
+> This policy is not based on AI detection. Enforcement is based on observed
+> contribution quality, reviewer confidence, and adherence to project rules.
 
 ## Practical Guidance for New Contributors
 
