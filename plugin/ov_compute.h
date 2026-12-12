@@ -438,6 +438,7 @@ struct OvComputeInfo : OrtNodeComputeInfo {
   virtual OrtStatus* SetReorderKVCacheStatus(const std::vector<int32_t>& /*src_indices*/, const std::vector<int32_t>& /*dst_indices*/) {
     return nullptr;
   }
+  virtual std::string GetEpContextNotes() const { return {}; }
 
   Ort::Logger GetLogger() const { return logger_; }
 

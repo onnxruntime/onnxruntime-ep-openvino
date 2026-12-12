@@ -131,6 +131,11 @@ GQA is currently unsupported by default. This option only enables support;
 `false`, `0`, or omission cannot disable support provided by the operator list or
 `ORT_OPENVINO_ACCEPT_OPS`.
 
+`hint_enable_npu_mla` accepts `true`, `false`, `1`, or `0` (case-insensitive),
+defaulting to `false`. Set it to `true` or `1` alongside `NPU_USE_NPUW=YES` to
+opt in to stateless NPUW `com.microsoft::MultiHeadLatentAttention` support on
+direct `NPU` devices when using an OpenVINO build with NPUW MLA support.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

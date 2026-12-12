@@ -145,3 +145,37 @@ endforeach()
 # Install step
 install(TARGETS ${TARGET_NAME} RUNTIME DESTINATION $<CONFIG>/bin)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/testdata/ DESTINATION $<CONFIG>/bin/testdata PATTERN "*.gitattributes" EXCLUDE)
+
+# Keep the ABI test binary independent of OpenVINO; this unit test exercises
+# stateful graph patching, KV-cache reorder, and chat-history helpers directly.
+add_executable(ovep_stateful_unit_tests
+    unit/ov_stateful_patch_utils_test.cpp
+    ../common/ov_utils.cc
+    ../plugin/ov_stateful_patch_utils.cc)
+set_target_properties(ovep_stateful_unit_tests PROPERTIES CXX_STANDARD 23)
+target_include_directories(ovep_stateful_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../plugin
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common
+    ${CMAKE_BINARY_DIR}/common
+    ${ONNXRUNTIME_ROOT_DIR}/include)
+target_link_libraries(ovep_stateful_unit_tests PRIVATE GTest::gtest_main openvino::runtime)
+if(UNIX)
+    target_link_libraries(ovep_stateful_unit_tests PRIVATE Threads::Threads)
+    set_target_properties(ovep_stateful_unit_tests PROPERTIES
+        INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib"
+        BUILD_WITH_INSTALL_RPATH FALSE)
+endif()
+if(MSVC)
+    target_compile_options(ovep_stateful_unit_tests PRIVATE
+        "/W4"
+        "/WX"
+        "/external:anglebrackets"
+        "/external:W0"
+        "/Zc:__cplusplus")
+else()
+    target_compile_options(ovep_stateful_unit_tests PRIVATE "-Wall" "-Wextra" "-Werror")
+endif()
+install(TARGETS ovep_stateful_unit_tests RUNTIME DESTINATION $<CONFIG>/bin)
+add_test(NAME ovep_stateful_unit_tests
+    COMMAND "${CMAKE_INSTALL_PREFIX}/$<CONFIG>/bin/ovep_stateful_unit_tests${CMAKE_EXECUTABLE_SUFFIX}"
+    WORKING_DIRECTORY "${CMAKE_INSTALL_PREFIX}/$<CONFIG>/bin")

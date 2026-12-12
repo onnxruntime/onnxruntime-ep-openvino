@@ -242,6 +242,7 @@ static const std::vector<SupportedOp> kAllSupportedOps = {
     {OpenVINOVersion(2024, 4), "MatMulIntegerToFloat", kMicrosoftDomain},
     {OpenVINOVersion(2024, 4), "MatMulNBits", kMicrosoftDomain},
     {OpenVINOVersion(2024, 4), "MultiHeadAttention", kMicrosoftDomain},
+    {OpenVINOVersion(2027, 0), "MultiHeadLatentAttention", kMicrosoftDomain},
     {OpenVINOVersion(2024, 4), "Pad", kMicrosoftDomain},
     {OpenVINOVersion(2024, 4), "QuickGelu", kMicrosoftDomain},
     {OpenVINOVersion(2024, 4), "Range", kMicrosoftDomain},

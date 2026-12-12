@@ -26,6 +26,7 @@ class EpContextSession {
     std::string partition_name;
     std::string fused_node_name;
     ModelFilePaths paths;
+    std::string notes{};
   };
 
   EpContextSession(EpContextSessionConfig config, Ort::Logger logger,

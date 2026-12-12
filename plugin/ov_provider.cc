@@ -285,8 +285,100 @@ const char* OpenVINOEpPlugin::GetCompiledModelCompatibilityInfo(const OrtGraph* 
   return cached_compatibility_info_.c_str();
 }
 
+static std::optional<bool> GetBoolProperty(const ov::AnyMap& config, const std::string& key) {
+  const auto it = config.find(key);
+  if (it == config.end()) {
+    return std::nullopt;
+  }
+  // Validated during ParseProviderOptions() at CreateEp().
+  return it->second.as<bool>();
+}
+
+static std::optional<ov::PartialShape> GetNodeInputPartialShape(const Ort::ConstValueInfo& vi,
+                                                                const ReshapeMap& reshape_input) {
+  if (vi == nullptr) {
+    return std::nullopt;
+  }
+  const std::string name = vi.GetName();
+  if (name.empty()) {
+    return std::nullopt;
+  }
+  if (const auto it = reshape_input.find(name); it != reshape_input.end()) {
+    return it->second;
+  }
+  const Ort::ConstTypeInfo type_info = vi.TypeInfo();
+  if (type_info == nullptr || type_info.GetONNXType() != ONNX_TYPE_TENSOR) {
+    return std::nullopt;
+  }
+  const auto ort_shape = type_info.GetTensorTypeAndShapeInfo().GetShape();
+  std::vector<ov::Dimension> dims;
+  dims.reserve(ort_shape.size());
+  for (int64_t d : ort_shape) {
+    dims.push_back(d < 0 ? ov::Dimension::dynamic() : ov::Dimension(d));
+  }
+  return ov::PartialShape(std::move(dims));
+}
+
+// On direct NPU devices, MLA is only supported through compatible stateless NPUW dispatch
+// (GQACompiledModel) when explicitly opted in via hint_enable_npu_mla (so public OpenVINO 2027.0
+// builds without NPUW MLA support do not overclaim) and when query/past_kv shapes satisfy NPUW
+// MLA's static batch/seq_len contract. enable_causallm (which injects NPUW_LLM=YES ->
+// LLMCompiledModel), explicit NPUW_GQA=NO, and other specialized NPUW frontends are rejected
+// conservatively so MLA is never routed to an unsupported NPUW pipeline.
+static bool IsStatelessNpuwMlaEnabledForNpuDevice(const Ort::ConstNode& node,
+                                                  const OpenVINOEpProviderOptions& options,
+                                                  const OvDevice& ov_device) {
+  if (options.enable_causallm_ || !options.hint_enable_npu_mla_) {
+    return false;
+  }
+
+  const ov::AnyMap config = options.GetDeviceConfig(ov_device);
+  if (!GetBoolProperty(config, "NPU_USE_NPUW").value_or(false)) {
+    return false;
+  }
+
+  if (const auto use_gqa = GetBoolProperty(config, "NPUW_GQA"); use_gqa.has_value() && !*use_gqa) {
+    return false;
+  }
+
+  static constexpr std::array<const char*, 5> kIncompatibleNpuwFrontends = {
+      "NPUW_LLM", "NPUW_FLUX2", "NPUW_VISION_MERGER", "NPUW_PA", "NPUW_KOKORO"};
+  for (const char* frontend_key : kIncompatibleNpuwFrontends) {
+    if (GetBoolProperty(config, frontend_key).value_or(false)) {
+      return false;
+    }
+  }
+
+  // NPUW MLA lowering (analyze_mla_node) requires rank-3 query with static positive batch and
+  // sequence length, and optional rank-4 past_kv with at most axis 2 (past_seq) dynamic.
+  const auto inputs = node.GetInputs();
+  if (inputs.empty()) {
+    return false;
+  }
+  const auto query_ps = GetNodeInputPartialShape(inputs[0], options.reshape_input_);
+  if (!query_ps.has_value() || query_ps->rank().is_dynamic() || query_ps->rank().get_length() != 3 ||
+      !(*query_ps)[0].is_static() || !(*query_ps)[1].is_static() ||
+      (*query_ps)[0].get_length() <= 0 || (*query_ps)[1].get_length() <= 0) {
+    return false;
+  }
+
+  if (inputs.size() > 2 && inputs[2] != nullptr && !inputs[2].GetName().empty()) {
+    const auto past_ps = GetNodeInputPartialShape(inputs[2], options.reshape_input_);
+    if (!past_ps.has_value() || past_ps->rank().is_dynamic() || past_ps->rank().get_length() != 4 ||
+        !(*past_ps)[0].is_static() || !(*past_ps)[1].is_static() || !(*past_ps)[3].is_static() ||
+        (*past_ps)[0].get_length() <= 0 || (*past_ps)[1].get_length() <= 0 || (*past_ps)[3].get_length() <= 0 ||
+        (*past_ps)[0] != (*query_ps)[0]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 // Checks that a node and all nodes within its subgraphs (If/Loop/Scan) are supported.
-static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOEpProviderOptions& options) {
+static bool NodeAndSubnodesSupported(const Ort::ConstNode& node,
+                                     const OpenVINOEpProviderOptions& options,
+                                     const OvDevice& ov_device) {
   // The hint only adds support; it must not veto GQA once the supported-op list enables it.
   const bool gqa_opt_in = options.hint_enable_gqa_ &&
                           node.GetOperatorType() == std::string_view{"GroupQueryAttention"} &&
@@ -296,9 +388,21 @@ static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOE
     return false;
   }
 
+  // Plain NPU compilation without stateless NPUW does not support MultiHeadLatentAttention.
+  // Claim it on direct NPU devices only for compatible stateless NPUW dispatch; meta-devices
+  // that include NPU (e.g. AUTO:NPU) are conservatively excluded because OVEP does not forward
+  // per-device NPUW config through AUTO.
+  if (node.GetOperatorType() == std::string_view{"MultiHeadLatentAttention"} &&
+      node.GetDomain() == std::string_view{"com.microsoft"} &&
+      ov_device.Contains("NPU")) {
+    if (!ov_device.IsDeviceType("NPU") || !IsStatelessNpuwMlaEnabledForNpuDevice(node, options, ov_device)) {
+      return false;
+    }
+  }
+
   for (const auto& [attr_name, ort_subgraph] : node.GetSubgraphs()) {
     for (const auto& sub_node : Ort::ConstGraph{ort_subgraph}.GetNodes()) {
-      if (!NodeAndSubnodesSupported(sub_node, options)) {
+      if (!NodeAndSubnodesSupported(sub_node, options, ov_device)) {
         return false;
       }
     }
@@ -342,10 +446,32 @@ OrtStatus* OpenVINOEpPlugin::GetCapability(const OrtGraph* graph, OrtEpGraphSupp
   }
 
   if (!has_ov_ep_ctx_node) {
+    if (options_.provider_options_.enable_causallm_) {
+      // CausalLM mode requires the entire graph to be compiled as a single stateful subgraph.
+      // If any node is unsupported, claim zero nodes so ORT can fall back cleanly (e.g. to CPU EP)
+      // instead of creating partial partitions that fail later in Compile().
+      std::vector<const OrtNode*> supported_nodes;
+      supported_nodes.reserve(nodes.size());
+      for (const auto& node : nodes) {
+        if (EpContextNode::IsEpContextNode(node) ||
+            !NodeAndSubnodesSupported(node, options_.provider_options_, ov_device_)) {
+          ORT_CXX_LOGF(logger_, ORT_LOGGING_LEVEL_INFO,
+                       "GetCapability: enable_causallm requires full graph support; declining graph due to unsupported node '%s' (%s)",
+                       node.GetName().c_str(), node.GetOperatorType().c_str());
+          return nullptr;
+        }
+        supported_nodes.push_back(node);
+      }
+      if (!supported_nodes.empty()) {
+        OVEP_RETURN_IF_ERROR(add_nodes_to_fuse(supported_nodes));
+      }
+      return nullptr;
+    }
+
     std::vector<const OrtNode*> supported_nodes;
     for (const auto& node : nodes) {
       // We still check for ep context node since there might be ep context nodes from other providers and we want to skip those.
-      if (!EpContextNode::IsEpContextNode(node) && NodeAndSubnodesSupported(node, options_.provider_options_)) {
+      if (!EpContextNode::IsEpContextNode(node) && NodeAndSubnodesSupported(node, options_.provider_options_, ov_device_)) {
         supported_nodes.push_back(node);
       } else {
         // Flush accumulated supported nodes before the break
@@ -603,7 +729,7 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
                                       ? Ort::ConstGraph{nullptr}
                                       : ort_graph;
         OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_, source_graph), std::move(ep_context_node)));
-        ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths},
+        ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths, ov_compute->GetEpContextNotes()},
                                               std::move(io_mapping.input_names), std::move(io_mapping.output_names),
                                               ov_compute->GetCompiledModel(), !is_native_ep_context);
         node_compute_infos[i] = ov_compute.release();
@@ -650,7 +776,7 @@ OrtStatus* OpenVINOEpPlugin::Compile(const OrtGraph** graphs, const OrtNode** fu
     }
 
     OVEP_RETURN_IF_ERROR(ov_compute->Init(build_init_params(ov_device_, ort_graph), ort_graph));
-    ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths},
+    ep_context_session_.RegisterPartition(i, {output_node_name, ort_fused_node.GetName(), paths, ov_compute->GetEpContextNotes()},
                                           std::move(io_mapping.input_names), std::move(io_mapping.output_names),
                                           ov_compute->GetCompiledModel(), true);
 

@@ -42,6 +42,7 @@ void EpContextSession::RegisterPartition(size_t index, const PartitionMetadata& 
   node.ep_sdk_version = to_string(OpenVINOVersion::GetBuiltVersion());
   node.source = kOpenVINOExecutionProvider;
   node.onnx_model_filename = ToUtf8String(metadata.paths.model_path.filename());
+  node.notes = metadata.notes;
   shared_context_->AddNativeBlob(node.partition_name, model);
   if (config_.embed_) {
     node.main_context = partitions_.empty() ? 1 : 0;
