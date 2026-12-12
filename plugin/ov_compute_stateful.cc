@@ -9,6 +9,7 @@
 #include <format>
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <regex>
 
 #include "ov_compute_stateful.h"
@@ -237,6 +238,9 @@ OrtStatus* OvComputeInfoStateful::StatefulPostCompileInit(const OvDevice& ov_dev
 
   bool gpu_or_npu = (ov_device.Contains("NPU") || ov_device.Contains("GPU"));
 
+  last_state_batch_ = 0;
+  current_infer_batch_ = 1;
+
   // If GPU or NPU are being used, and if this model takes in either "input_ids" or "inputs_embeds",
   // enable use of chat history caching. It's enabled for GPU right now as get_state API is supported only
   // when KV-cache compression is disabled, and it's enabled by default.
@@ -276,6 +280,7 @@ OrtStatus* OvComputeInfoStateful::StatefulPostCompileInit(const OvDevice& ov_dev
                                       "Compiled Model must have 'input_ids' tensor of element type i64 when prefill uses full chat history.");
         }
       }
+      chat_history_cache_.Configure(primary_seq_tensor_is_embeds_, embeds_hidden_size_, has_position_ids_);
     }
   }
 
@@ -293,6 +298,7 @@ OrtStatus* OvComputeInfoStateful::StatefulPostCompileInit(const OvDevice& ov_dev
 }
 
 OrtStatus* OvComputeInfoStateful::PostInfer() {
+  last_state_batch_ = current_infer_batch_;
   CleanReorderKVCacheStatus();
   return nullptr;
 }
@@ -360,6 +366,8 @@ OrtStatus* OvComputeInfoStateful::StatefulCompile(std::shared_ptr<ov::Model> mod
     LogBasicModelInfo(model, logger_);
   }
 
+  reorder_kv_state_names_ = CollectReorderKVVariableIds(model, &reorder_kv_states_have_init_);
+
   auto kv_pos = GetKVAxesPos(model);
   if (ov_device.Contains("NPU")) {
     KVDesc kv_desc;
@@ -395,66 +403,30 @@ static inline void FillTensor(ov::InferRequest infer_request, const std::string&
   infer_request.set_tensor(tensor_name, tensor);
 }
 
-template <typename T>
-static inline void CacheTensor(ov::InferRequest infer_request, const std::string& tensor_name, std::vector<T>& cache) {
-  auto tensor = infer_request.get_tensor(tensor_name);
-  OVEP_ENFORCE(tensor.get_element_type() == ov::element::from<T>(),
-               "CacheTensor: unexpected element type for '", tensor_name, "'");
-  const size_t old_size = cache.size();
-  const size_t append_size = tensor.get_size();
-  if (append_size == 0) {
-    return;
+size_t OvComputeInfoStateful::GetRuntimeBatchSize(ov::InferRequest& infer_request) const {
+  if (!primary_seq_tensor_name_.empty() && HasTensor(compiled_model_, primary_seq_tensor_name_)) {
+    const auto shape = infer_request.get_tensor(primary_seq_tensor_name_).get_shape();
+    if (!shape.empty()) {
+      return shape[0];
+    }
   }
-  OVEP_ENFORCE(append_size <= cache.max_size() - old_size, "CacheTensor: cache size overflow");
-  cache.resize(old_size + append_size);
-
-  // Remote inputs require a device-to-host copy before chat history can read them.
-  ov::Tensor host_view(tensor.get_element_type(), tensor.get_shape(), cache.data() + old_size);
-  tensor.copy_to(host_view);
-}
-
-static inline void SetTensorFromCache(ov::InferRequest infer_request, const std::string& tensor_name,
-                                      const std::vector<int64_t>& cache_data) {
-  auto tensor = infer_request.get_tensor(tensor_name);
-  OVEP_ENFORCE(tensor.get_element_type() == ov::element::i64,
-               "SetTensorFromCache: expected i64 tensor for '", tensor_name, "'");
-  auto new_shape = tensor.get_shape();
-  OVEP_ENFORCE(new_shape.size() == 2,
-               "SetTensorFromCache: expected rank 2 tensor for '", tensor_name, "', got rank ", new_shape.size());
-  new_shape[1] = cache_data.size();
-
-  auto new_tensor = ov::Tensor(tensor.get_element_type(), new_shape);
-  OVEP_ENFORCE(new_tensor.get_size() == cache_data.size(),
-               "SetTensorFromCache: tensor element count does not match cached data size for '", tensor_name, "'");
-  auto* pNewData = new_tensor.data<int64_t>();
-  std::memcpy(pNewData, cache_data.data(), cache_data.size() * sizeof(int64_t));
-
-  infer_request.set_tensor(tensor_name, new_tensor);
-}
-
-// Embeddings-specific counterpart for "inputs_embeds" (fp32, rank 3, [1, seq_len, hidden_size])
-// used instead of SetTensorFromCache when this compiled model's input is
-// "inputs_embeds" rather than "input_ids"
-static inline void SetEmbeddingsTensorFromCache(ov::InferRequest infer_request, const std::string& tensor_name,
-                                                const std::vector<float>& cache_data, size_t hidden_size) {
-  auto tensor = infer_request.get_tensor(tensor_name);
-  OVEP_ENFORCE(tensor.get_element_type() == ov::element::f32,
-               "SetEmbeddingsTensorFromCache: expected f32 tensor for '", tensor_name, "'");
-  auto new_shape = tensor.get_shape();
-  OVEP_ENFORCE(new_shape.size() == 3,
-               "SetEmbeddingsTensorFromCache: expected rank 3 tensor for '", tensor_name, "', got rank ", new_shape.size());
-  OVEP_ENFORCE(hidden_size > 0 && cache_data.size() % hidden_size == 0,
-               "SetEmbeddingsTensorFromCache: cached data size is not a multiple of hidden_size for '", tensor_name, "'");
-  new_shape[1] = cache_data.size() / hidden_size;
-  new_shape[2] = hidden_size;
-
-  auto new_tensor = ov::Tensor(tensor.get_element_type(), new_shape);
-  OVEP_ENFORCE(new_tensor.get_size() == cache_data.size(),
-               "SetEmbeddingsTensorFromCache: tensor element count does not match cached data size for '", tensor_name, "'");
-  auto* pNewData = new_tensor.data<float>();
-  std::memcpy(pNewData, cache_data.data(), cache_data.size() * sizeof(float));
-
-  infer_request.set_tensor(tensor_name, new_tensor);
+  if (onnx_to_ov_bindings_) {
+    for (const auto* candidate : {"inputs_embeds", "input_ids", "input_hidden_states"}) {
+      if (HasTensor(compiled_model_, candidate)) {
+        const auto shape = infer_request.get_tensor(candidate).get_shape();
+        if (!shape.empty()) {
+          return shape[0];
+        }
+      }
+    }
+    for (const auto& input_info : onnx_to_ov_bindings_->network_inputs_) {
+      const auto shape = infer_request.get_tensor(input_info.name).get_shape();
+      if (!shape.empty()) {
+        return shape[0];
+      }
+    }
+  }
+  return 1;
 }
 
 OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& infer_request) {
@@ -462,22 +434,35 @@ OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& 
     return nullptr;
   }
 
-  auto dst_tensor = infer_request.get_tensor("dst_idx");
-  auto dst_shape = dst_tensor.get_shape();
-  OVEP_RETURN_IF(dst_shape.size() != 4,
+  const auto dst_pshape = compiled_model_.input("dst_idx").get_partial_shape();
+  OVEP_RETURN_IF(!dst_pshape.rank().is_static() || dst_pshape.rank().get_length() != 4 ||
+                     !dst_pshape[1].is_static() || !dst_pshape[3].is_static(),
                  ort_api,
-                 "'dst_idx' tensor must be rank 4 when KV cache reorder is enabled");
-  const size_t kv_num_heads = dst_shape[1];
-  const size_t kv_head_size = dst_shape[3];
-
-  const size_t dst_batch = dst_shape[0] > 0 ? dst_shape[0] : 1;
+                 "'dst_idx' tensor must be rank 4 with static head and head-size dimensions when KV cache reorder is enabled");
+  const size_t kv_num_heads = gsl::narrow<size_t>(dst_pshape[1].get_length());
+  const size_t kv_head_size = gsl::narrow<size_t>(dst_pshape[3].get_length());
+  const auto dst_batch_dim = dst_pshape[0];
 
   if (!kv_src_indices_.empty()) {
     size_t runtime_batch = 1;
+    const auto* target_states = reorder_kv_state_names_.empty() ? nullptr : &reorder_kv_state_names_;
     if (auto validation_error = ValidateKVCacheReorderStates(
-            infer_request, kv_num_heads, kv_head_size, kv_src_indices_, kv_dst_indices_, runtime_batch)) {
+            infer_request, kv_num_heads, kv_head_size, kv_src_indices_, kv_dst_indices_, runtime_batch,
+            target_states)) {
       CleanReorderKVCacheStatus();
       return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, validation_error->c_str());
+    }
+
+    if (dst_batch_dim.is_static()) {
+      const size_t static_batch = gsl::narrow<size_t>(dst_batch_dim.get_length());
+      if (static_batch != runtime_batch) {
+        CleanReorderKVCacheStatus();
+        return ort_api.CreateStatus(
+            ORT_INVALID_ARGUMENT,
+            std::format("KV cache reorder 'dst_idx' batch dimension ({}) mismatches runtime KV state batch ({})",
+                        static_batch, runtime_batch)
+                .c_str());
+      }
     }
 
     ov::Tensor src_idx_tensor(ov::element::i32, {kv_src_indices_.size()});
@@ -485,15 +470,7 @@ OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& 
     std::copy(kv_src_indices_.begin(), kv_src_indices_.end(), src_ptr);
     infer_request.set_tensor("src_idx", src_idx_tensor);
 
-    const size_t reorder_batch = dst_shape[0] > 0 ? dst_shape[0] : runtime_batch;
-    if (dst_shape[0] > 1 && dst_shape[0] != runtime_batch) {
-      CleanReorderKVCacheStatus();
-      return ort_api.CreateStatus(
-          ORT_INVALID_ARGUMENT,
-          std::format("KV cache reorder 'dst_idx' batch dimension ({}) mismatches runtime KV state batch ({})",
-                      dst_shape[0], runtime_batch)
-              .c_str());
-    }
+    const size_t reorder_batch = runtime_batch;
     ov::Shape dst_idx_shape{reorder_batch, kv_num_heads, kv_dst_indices_.size(), kv_head_size};
     ov::Tensor dst_idx_tensor(ov::element::i32, dst_idx_shape);
     auto* dst_ptr = dst_idx_tensor.data<int32_t>();
@@ -513,8 +490,13 @@ OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& 
     if (src_tensor.get_shape() != ov::Shape{0}) {
       FillTensor(infer_request, "src_idx", ov::element::i32, {0}, 0);
     }
-    const ov::Shape empty_dst_shape{dst_batch, kv_num_heads, 0, kv_head_size};
-    if (dst_shape != empty_dst_shape) {
+    const size_t empty_dst_batch =
+        dst_batch_dim.is_static()
+            ? gsl::narrow<size_t>(dst_batch_dim.get_length())
+            : (reorder_kv_states_have_init_ ? current_infer_batch_ : last_state_batch_);
+    const ov::Shape empty_dst_shape{empty_dst_batch, kv_num_heads, 0, kv_head_size};
+    auto dst_tensor = infer_request.get_tensor("dst_idx");
+    if (dst_tensor.get_shape() != empty_dst_shape) {
       FillTensor(infer_request, "dst_idx", ov::element::i32, empty_dst_shape, 0);
     }
   }
@@ -524,61 +506,79 @@ OrtStatus* OvComputeInfoStateful::PrepareKVCacheReorderInputs(ov::InferRequest& 
 
 OrtStatus* OvComputeInfoStateful::PreInfer() {
   auto& infer_request = _infer_request->ov();
+  current_infer_batch_ = GetRuntimeBatchSize(infer_request);
 
-  OVEP_RETURN_IF_ERROR(PrepareKVCacheReorderInputs(infer_request));
+  bool will_replay_and_reset = false;
+  ov::Tensor primary_tensor;
+  ov::Tensor pos_tensor;
+  const ov::Tensor* pos_tensor_ptr = nullptr;
 
-  if (HasTensor(compiled_model_, "beam_idx")) {
-    // Workaround: Setting the value here as it cannot be set at the ORT GenAI layer currently.
-    // TODO(ankit): Address this issue and implement the fix at the appropriate layer.
-    FillTensor(infer_request, "beam_idx", ov::element::i32, {1}, 0);
+  // Inspect full-chat-history state before mutating caches, resetting KV state, or binding reorder tensors.
+  if (prefill_use_full_chat_history_) {
+    primary_tensor = infer_request.get_tensor(primary_seq_tensor_name_);
+    if (has_position_ids_) {
+      pos_tensor = infer_request.get_tensor("position_ids");
+      pos_tensor_ptr = &pos_tensor;
+    }
+
+    if (auto err = chat_history_cache_.InspectStep(primary_tensor, pos_tensor_ptr, will_replay_and_reset)) {
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, err->c_str());
+    }
+
+    if (will_replay_and_reset && kvcache_reorder_enabled_ && !kv_src_indices_.empty()) {
+      CleanReorderKVCacheStatus();
+      return ort_api.CreateStatus(
+          ORT_INVALID_ARGUMENT,
+          "KV cache reorder cannot be combined with a multi-token full-history replay call that resets KV state");
+    }
   }
 
-  // If 'prefill use full chat history' mode is enabled, we need to cache either "input_ids" or "inputs_embeds" and position_ids.
-  if (prefill_use_full_chat_history_) {
-    auto primary_tensor = infer_request.get_tensor(primary_seq_tensor_name_);
-    const auto primary_shape = primary_tensor.get_shape();
-    const size_t expected_rank = primary_seq_tensor_is_embeds_ ? 3 : 2;
-    OVEP_RETURN_IF(primary_shape.size() != expected_rank,
+  if (will_replay_and_reset) {
+    chat_history_cache_.AppendStep(primary_tensor, pos_tensor_ptr);
+
+    // Clear the internal KVCache state. For NPU device, this operation is a no-op.
+    infer_request.reset_state();
+    last_state_batch_ = 0;
+
+    infer_request.set_tensor(primary_seq_tensor_name_,
+                             chat_history_cache_.BuildPrimaryReplayTensor(primary_tensor.get_element_type()));
+    if (has_position_ids_ && chat_history_cache_.HasCachedPositionIds()) {
+      infer_request.set_tensor("position_ids",
+                               chat_history_cache_.BuildPositionIdsReplayTensor(pos_tensor.get_element_type()));
+    }
+
+    OVEP_RETURN_IF_ERROR(PrepareKVCacheReorderInputs(infer_request));
+  } else {
+    OVEP_RETURN_IF_ERROR(PrepareKVCacheReorderInputs(infer_request));
+    if (prefill_use_full_chat_history_) {
+      chat_history_cache_.AppendStep(primary_tensor, pos_tensor_ptr);
+    }
+  }
+
+  if (HasTensor(compiled_model_, "beam_idx")) {
+    // Workaround: Bind identity beam indices matching static or runtime batch size as it cannot
+    // be set at the ORT GenAI layer currently.
+    const auto beam_pshape = compiled_model_.input("beam_idx").get_partial_shape();
+    OVEP_RETURN_IF(!beam_pshape.rank().is_static() || beam_pshape.rank().get_length() != 1,
                    ort_api,
-                   std::format("'{}' tensor must have rank {}, got rank {}",
-                               primary_seq_tensor_name_, expected_rank, primary_shape.size())
-                       .c_str());
-
-    size_t cached_token_count = 0;
-    if (primary_seq_tensor_is_embeds_) {
-      CacheTensor(infer_request, primary_seq_tensor_name_, cached_inputs_embeds_);
-      cached_token_count = cached_inputs_embeds_.size() / embeds_hidden_size_;
-    } else {
-      CacheTensor(infer_request, primary_seq_tensor_name_, cached_input_ids_);
-      cached_token_count = cached_input_ids_.size();
-    }
-
-    // "position_ids" (GQA with Rotary Embeddings doesnt have position_ids) - check if exists
-    if (has_position_ids_) {
-      CacheTensor(infer_request, "position_ids", cached_position_ids_);
-    }
-
-    // If we're about to run the prefill model
-    const size_t current_token_count = primary_shape[1];
-    if (current_token_count > 1) {
-      // Check if the size of the current tensor does not match the accumulated cache.
-      // This indicates that we are running a subsequent prompt (not the initial prefill).
-      if (current_token_count != cached_token_count) {
-        // Clear the internal KVCache state. For NPU device, this operation is a no-op.
-        infer_request.reset_state();
-
-        // Set tensors using cached values
-        if (primary_seq_tensor_is_embeds_) {
-          SetEmbeddingsTensorFromCache(infer_request, primary_seq_tensor_name_, cached_inputs_embeds_, embeds_hidden_size_);
-        } else {
-          SetTensorFromCache(infer_request, primary_seq_tensor_name_, cached_input_ids_);
-        }
-
-        // Only override position_ids if it exists and we have cached values
-        if (has_position_ids_ && !cached_position_ids_.empty()) {
-          SetTensorFromCache(infer_request, "position_ids", cached_position_ids_);
+                   "'beam_idx' tensor must have static rank 1");
+    const size_t beam_batch =
+        beam_pshape[0].is_static() ? gsl::narrow<size_t>(beam_pshape[0].get_length()) : current_infer_batch_;
+    auto existing_beam = infer_request.get_tensor("beam_idx");
+    bool needs_update = existing_beam.get_shape() != ov::Shape{beam_batch};
+    if (!needs_update && beam_batch > 0) {
+      const auto* ptr = existing_beam.data<int32_t>();
+      for (size_t i = 0; i < beam_batch; ++i) {
+        if (ptr[i] != static_cast<int32_t>(i)) {
+          needs_update = true;
+          break;
         }
       }
+    }
+    if (needs_update) {
+      ov::Tensor beam_tensor(ov::element::i32, {beam_batch});
+      std::iota(beam_tensor.data<int32_t>(), beam_tensor.data<int32_t>() + beam_batch, int32_t{0});
+      infer_request.set_tensor("beam_idx", beam_tensor);
     }
   }
 
@@ -720,29 +720,16 @@ OrtStatus* OvComputeInfoStateful::KVCacheRewind(const size_t& index) {
   }
 
   if (prefill_use_full_chat_history_) {
+    // Resize per-batch cached history first so overflow fails before resetting KV state.
+    if (auto err = chat_history_cache_.Rewind(index)) {
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, err->c_str());
+    }
+
     // Clear the internal KVCache state. For NPU device, this operation is a no-op.
     {
       OVEP_TRACE(logger_, "ov::InferRequest::reset_state()");
       infer_request.reset_state();
-    }
-
-    // Resize the cached "input_ids" or "inputs_embeds" and "position_ids" to the specified token index.
-    if (primary_seq_tensor_is_embeds_) {
-      OVEP_RETURN_IF(embeds_hidden_size_ != 0 && index > std::numeric_limits<size_t>::max() / embeds_hidden_size_,
-                     ort_api,
-                     "KVCacheRewind: 'index * embeds_hidden_size_' would overflow");
-      const size_t target_elems = index * embeds_hidden_size_;
-      if (cached_inputs_embeds_.size() > target_elems) {
-        cached_inputs_embeds_.resize(target_elems);
-      }
-    } else {
-      if (cached_input_ids_.size() > index) {
-        cached_input_ids_.resize(index);
-      }
-    }
-
-    if (cached_position_ids_.size() > index) {
-      cached_position_ids_.resize(index);
+      last_state_batch_ = 0;
     }
   } else {
     // If index == 0, we are clearing the entire KVCache, so simply reset the state.
@@ -750,6 +737,7 @@ OrtStatus* OvComputeInfoStateful::KVCacheRewind(const size_t& index) {
       {
         OVEP_TRACE(logger_, "ov::InferRequest::reset_state()");
         infer_request.reset_state();
+        last_state_batch_ = 0;
       }
       return nullptr;
     }

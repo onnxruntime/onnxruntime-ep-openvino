@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "ov_compute.h"
+#include "ov_stateful_patch_utils.h"
 
 namespace onnxruntime {
 namespace openvino_ep_plugin {
@@ -42,6 +45,7 @@ struct OvComputeInfoStateful : OvComputeInfo {
                                      const std::shared_ptr<SharedContext>& shared_context);
   OrtStatus* PrepareKVCacheReorderInputs(ov::InferRequest& infer_request);
   void CleanReorderKVCacheStatus();
+  size_t GetRuntimeBatchSize(ov::InferRequest& infer_request) const;
 
   std::unique_ptr<WrappedInferRequest> _infer_request;
 
@@ -51,11 +55,13 @@ struct OvComputeInfoStateful : OvComputeInfo {
   bool primary_seq_tensor_is_embeds_ = false;
   std::string primary_seq_tensor_name_;
   size_t embeds_hidden_size_ = 0;
-  std::vector<int64_t> cached_input_ids_;
-  std::vector<float> cached_inputs_embeds_;
-  std::vector<int64_t> cached_position_ids_;
+  openvino_ep::StatefulChatHistoryCache chat_history_cache_;
   bool has_position_ids_ = false;
   bool kvcache_reorder_enabled_ = false;
+  std::unordered_set<std::string> reorder_kv_state_names_;
+  bool reorder_kv_states_have_init_ = false;
+  size_t last_state_batch_ = 0;
+  size_t current_infer_batch_ = 1;
   std::vector<int32_t> kv_src_indices_;
   std::vector<int32_t> kv_dst_indices_;
 

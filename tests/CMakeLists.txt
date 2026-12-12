@@ -160,7 +160,7 @@ target_include_directories(ovep_kv_reorder_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../plugin
     ${CMAKE_CURRENT_SOURCE_DIR}/../common
     ${CMAKE_BINARY_DIR}/common
-    ${ONNXRUNTIME_ROOT_DIR}/include)
+    ${ONNXRUNTIME_INCLUDE_DIR})
 target_link_libraries(ovep_kv_reorder_unit_tests PRIVATE GTest::gtest_main openvino::runtime)
 if(UNIX)
     target_link_libraries(ovep_kv_reorder_unit_tests PRIVATE Threads::Threads)
