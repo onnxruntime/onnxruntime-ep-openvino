@@ -264,7 +264,8 @@ static const std::vector<SupportedOp> kAllSupportedOps = {
 };
 
 SupportedOps::SupportedOps(const OpenVINOVersion& ov_version)
-    : version_(ov_version) {
+    : version_(ov_version),
+      gqa_hint_allowed_(ov_version >= OpenVINOVersion(2026, 3)) {
   // Filter operations based on the provided OpenVINO version
   for (const auto& op : kAllSupportedOps) {
     if (ov_version >= op.min_version) {
@@ -279,10 +280,14 @@ SupportedOps::SupportedOps(const OpenVINOVersion& ov_version)
     }
   }
 
-  // Apply rejections after acceptance so ORT_OPENVINO_REJECT_OPS takes precedence.
+  // Apply rejections after acceptance so ORT_OPENVINO_REJECT_OPS takes precedence over
+  // both the operator list and hint_enable_gqa.
   if (features::reject_ops.is_supported() && !features::reject_ops.value_.empty()) {
     for (const auto& entry : features::reject_ops.value_) {
       ops_.erase({entry.first, entry.second});
+      if (entry.first == "GroupQueryAttention" && entry.second == kMicrosoftDomain) {
+        gqa_hint_allowed_ = false;
+      }
     }
   }
 }

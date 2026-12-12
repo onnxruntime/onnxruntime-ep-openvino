@@ -2,11 +2,26 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
+#include <cstring>
+#include <format>
 #include <limits>
+#include <queue>
+#include <string_view>
+#include <unordered_set>
 
 #include "ov_utils.h"
 #include "ov_stateful_patch_utils.h"
+#include "openvino/core/symbol.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
+#include "openvino/op/util/gather_base.hpp"
+#include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/scatter_elements_update_base.hpp"
+#include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "openvino/runtime/compiled_model.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 
 namespace onnxruntime {
 namespace openvino_ep {
@@ -102,13 +117,21 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
   std::shared_ptr<ov::opset13::Parameter> dst_idx;
 
   if (should_add_kvcache_reorder) {
-    src_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, ov::PartialShape({update_shape[2]}));
+    // Reorder index length is independent of cache capacity (0 on normal decode, N on reorder).
+    src_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, ov::PartialShape({ov::Dimension::dynamic()}));
     src_idx->set_friendly_name("src_idx");
     src_idx->output(0).get_tensor().add_names({"src_idx"});
     ov_model->add_parameters({src_idx});
     not_kv_inputs.push_back(src_idx->get_friendly_name());
 
-    dst_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, update_shape);
+    // Keep dst_idx directly connected with update_shape's batch dimension so backend
+    // KVCacheFusion matchers see a Parameter feeding ScatterElementsUpdate directly.
+    const ov::PartialShape dst_param_shape{
+        update_shape[0],
+        update_shape[1],
+        ov::Dimension::dynamic(),
+        update_shape[3]};
+    dst_idx = std::make_shared<ov::opset13::Parameter>(ov::element::i32, dst_param_shape);
     dst_idx->set_friendly_name("dst_idx");
     dst_idx->output(0).get_tensor().add_names({"dst_idx"});
     ov_model->add_parameters({dst_idx});
@@ -152,6 +175,510 @@ void FuseCacheReorder(std::shared_ptr<ov::Model> ov_model,
 
   // Validate the modified model
   ov_model->validate_nodes_and_infer_types();
+}
+
+namespace {
+
+std::shared_ptr<ov::op::util::ReadValueBase> FindSourceReadValue(ov::Output<ov::Node> output) {
+  std::unordered_set<const ov::Node*> visited;
+  while (auto* node = output.get_node()) {
+    if (!visited.insert(node).second) {
+      return nullptr;
+    }
+    if (auto rv = ov::as_type_ptr<ov::op::util::ReadValueBase>(output.get_node_shared_ptr())) {
+      return rv;
+    }
+    if (ov::is_type<ov::op::v0::Convert>(node) && node->get_input_size() == 1) {
+      output = node->input_value(0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+bool HasCompatibleSequenceAxis2Consumers(const ov::Output<ov::Node>& kv_param) {
+  std::queue<ov::Output<ov::Node>> worklist;
+  std::unordered_set<const ov::Node*> visited;
+  worklist.push(kv_param);
+  visited.insert(kv_param.get_node());
+
+  while (!worklist.empty()) {
+    auto current = worklist.front();
+    worklist.pop();
+
+    for (const auto& consumer_input : current.get_target_inputs()) {
+      auto* node = consumer_input.get_node();
+      if (node == nullptr) {
+        continue;
+      }
+
+      // Metadata-only shape queries do not change KV cache layout.
+      if (ov::is_type<ov::op::v0::ShapeOf>(node) || ov::is_type<ov::op::v3::ShapeOf>(node)) {
+        continue;
+      }
+
+      if (ov::is_type<ov::op::v1::Transpose>(node)) {
+        if (node->get_input_size() < 2) {
+          return false;
+        }
+        auto order_const = ov::as_type_ptr<ov::op::v0::Constant>(node->input_value(1).get_node_shared_ptr());
+        if (!order_const) {
+          return false;
+        }
+        const auto perm = order_const->cast_vector<int64_t>();
+        if (perm != std::vector<int64_t>{0, 1, 2, 3}) {
+          return false;
+        }
+        if (visited.insert(node).second) {
+          worklist.push(node->output(0));
+        }
+        continue;
+      }
+
+      if (ov::is_type<ov::op::v1::Reshape>(node) ||
+          ov::is_type<ov::op::v0::Squeeze>(node) ||
+          ov::is_type<ov::op::v0::Unsqueeze>(node)) {
+        return false;
+      }
+
+      if (auto* concat = ov::as_type<ov::op::v0::Concat>(node)) {
+        int64_t axis = concat->get_axis();
+        if (axis < 0) {
+          axis += 4;
+        }
+        if (axis != 2) {
+          return false;
+        }
+        continue;
+      }
+
+      if (std::string_view(node->get_type_name()).find("GroupQueryAttention") != std::string_view::npos) {
+        const size_t port = consumer_input.get_index();
+        if (port != 3 && port != 4) {
+          return false;
+        }
+        continue;
+      }
+
+      if (ov::is_type<ov::op::v8::Slice>(node)) {
+        if (node->get_input_size() >= 5) {
+          auto axes_const = ov::as_type_ptr<ov::op::v0::Constant>(node->input_value(4).get_node_shared_ptr());
+          if (!axes_const) {
+            return false;
+          }
+          const auto axes = axes_const->cast_vector<int64_t>();
+          bool slices_axis_2 = false;
+          for (int64_t axis : axes) {
+            if (axis < 0) {
+              axis += 4;
+            }
+            if (axis == 2) {
+              slices_axis_2 = true;
+            }
+          }
+          if (!slices_axis_2) {
+            return false;
+          }
+        }
+        continue;
+      }
+
+      // Walk through rank-preserving transparent ops (Convert, simple elementwise ops)
+      // so delayed layout changes such as Convert -> Transpose are also caught.
+      if (ov::is_type<ov::op::v0::Convert>(node) ||
+          ov::is_type<ov::op::util::UnaryElementwiseArithmetic>(node) ||
+          ov::is_type<ov::op::util::BinaryElementwiseArithmetic>(node)) {
+        const auto& out_pshape = node->get_output_partial_shape(0);
+        if (!out_pshape.rank().is_static() || out_pshape.rank().get_length() != 4) {
+          return false;
+        }
+        if (visited.insert(node).second) {
+          worklist.push(node->output(0));
+        }
+        continue;
+      }
+    }
+  }
+
+  return true;
+}
+
+}  // namespace
+
+std::unordered_set<std::string> CollectReorderKVVariableIds(const std::shared_ptr<const ov::Model>& model,
+                                                            bool* all_have_init_value) {
+  std::unordered_set<std::string> variable_ids;
+  if (all_have_init_value != nullptr) {
+    *all_have_init_value = false;
+  }
+  if (!model) {
+    return variable_ids;
+  }
+
+  std::shared_ptr<ov::op::v0::Parameter> src_param;
+  std::shared_ptr<ov::op::v0::Parameter> dst_param;
+  for (const auto& param : model->get_parameters()) {
+    const auto& names = param->output(0).get_names();
+    if (names.count("src_idx") > 0 || param->get_friendly_name() == "src_idx") {
+      src_param = param;
+    }
+    if (names.count("dst_idx") > 0 || param->get_friendly_name() == "dst_idx") {
+      dst_param = param;
+    }
+  }
+
+  bool any_collected = false;
+  bool all_init = true;
+  auto record_read_value = [&](const ov::Output<ov::Node>& data_input) {
+    if (auto rv = FindSourceReadValue(data_input)) {
+      variable_ids.insert(rv->get_variable_id());
+      any_collected = true;
+      if (rv->get_input_size() == 0) {
+        all_init = false;
+      }
+    }
+  };
+
+  if (src_param) {
+    for (const auto& target_input : src_param->output(0).get_target_inputs()) {
+      auto* node = target_input.get_node();
+      if (node != nullptr && target_input.get_index() == 1 &&
+          ov::is_type<ov::op::util::GatherBase>(node) && node->get_input_size() >= 2) {
+        record_read_value(node->input_value(0));
+      }
+    }
+  }
+
+  if (dst_param) {
+    for (const auto& target_input : dst_param->output(0).get_target_inputs()) {
+      auto* node = target_input.get_node();
+      if (node != nullptr && target_input.get_index() == 1 &&
+          ov::is_type<ov::op::util::ScatterElementsUpdateBase>(node) && node->get_input_size() >= 3) {
+        record_read_value(node->input_value(0));
+      }
+    }
+  }
+
+  if (all_have_init_value != nullptr) {
+    *all_have_init_value = any_collected && all_init;
+  }
+  return variable_ids;
+}
+
+std::optional<std::string> ValidateKVCacheReorderStates(
+    ov::InferRequest& infer_request,
+    size_t kv_num_heads,
+    size_t kv_head_size,
+    const std::vector<int32_t>& src_indices,
+    const std::vector<int32_t>& dst_indices,
+    size_t& out_batch_size,
+    const std::unordered_set<std::string>* target_state_names) {
+  if (src_indices.size() != dst_indices.size()) {
+    return std::format("KV cache reorder source and destination index counts must match ({} vs {})",
+                       src_indices.size(), dst_indices.size());
+  }
+
+  std::unordered_set<int32_t> seen_dst;
+  seen_dst.reserve(dst_indices.size());
+  for (size_t i = 0; i < src_indices.size(); ++i) {
+    if (src_indices[i] < 0 || dst_indices[i] < 0) {
+      return std::format("KV cache reorder indices must be non-negative (src={}, dst={})",
+                         src_indices[i], dst_indices[i]);
+    }
+    if (!seen_dst.insert(dst_indices[i]).second) {
+      return std::format("KV cache reorder destination indices must be unique (duplicate dst={})",
+                         dst_indices[i]);
+    }
+  }
+
+  // Only inspect runtime KV states on a real reorder (non-empty indices) so normal decode stays zero-copy.
+  auto states = infer_request.query_state();
+  const bool filter_states = (target_state_names != nullptr && !target_state_names->empty());
+
+  std::optional<size_t> expected_batch;
+  std::optional<size_t> expected_seq_len;
+  std::unordered_set<std::string> matched_targets;
+  size_t validated_count = 0;
+
+  for (auto& state : states) {
+    const std::string state_name = state.get_name();
+    if (filter_states && target_state_names->find(state_name) == target_state_names->end()) {
+      continue;
+    }
+
+    const auto state_shape = state.get_state().get_shape();
+    if (state_shape.size() != 4) {
+      return std::format("KV cache reorder expected rank-4 KV state '{}', got rank {}",
+                         state_name, state_shape.size());
+    }
+    if (state_shape[1] != kv_num_heads || state_shape[3] != kv_head_size) {
+      return std::format("KV cache reorder state '{}' shape [{}, {}, {}, {}] mismatches expected [*, {}, *, {}]",
+                         state_name, state_shape[0], state_shape[1], state_shape[2], state_shape[3],
+                         kv_num_heads, kv_head_size);
+    }
+    if (state_shape[0] == 0) {
+      return std::format("KV cache reorder state '{}' has empty batch dimension", state_name);
+    }
+
+    if (!expected_batch.has_value()) {
+      expected_batch = state_shape[0];
+      expected_seq_len = state_shape[2];
+    } else {
+      if (state_shape[0] != *expected_batch) {
+        return std::format("KV cache reorder requires matching batch size across KV states ({} vs {} for '{}')",
+                           *expected_batch, state_shape[0], state_name);
+      }
+      if (state_shape[2] != *expected_seq_len) {
+        return std::format(
+            "KV cache reorder requires matching runtime sequence length across KV states ({} vs {} for '{}')",
+            *expected_seq_len, state_shape[2], state_name);
+      }
+    }
+
+    ++validated_count;
+    if (filter_states) {
+      matched_targets.insert(state_name);
+    }
+  }
+
+  if (validated_count == 0) {
+    return "KV cache reorder requires at least one initialized KV state";
+  }
+  if (filter_states && matched_targets.size() != target_state_names->size()) {
+    return std::format("KV cache reorder expected {} participating KV states, found {}",
+                       target_state_names->size(), matched_targets.size());
+  }
+
+  const size_t seq_len = *expected_seq_len;
+  for (size_t i = 0; i < src_indices.size(); ++i) {
+    if (static_cast<size_t>(src_indices[i]) >= seq_len || static_cast<size_t>(dst_indices[i]) >= seq_len) {
+      return std::format("KV cache reorder index out of bounds for runtime sequence length {} (src={}, dst={})",
+                         seq_len, src_indices[i], dst_indices[i]);
+    }
+  }
+
+  out_batch_size = *expected_batch;
+  return std::nullopt;
+}
+
+void StatefulChatHistoryCache::Configure(bool is_embeds, size_t embeds_hidden_size, bool has_position_ids) {
+  is_embeds_ = is_embeds;
+  embeds_hidden_size_ = embeds_hidden_size;
+  has_position_ids_ = has_position_ids;
+  cached_input_ids_.clear();
+  cached_inputs_embeds_.clear();
+  cached_position_ids_.clear();
+}
+
+size_t StatefulChatHistoryCache::CachedBatchSize() const {
+  return is_embeds_ ? cached_inputs_embeds_.size() : cached_input_ids_.size();
+}
+
+size_t StatefulChatHistoryCache::CachedSeqLen() const {
+  if (is_embeds_) {
+    if (cached_inputs_embeds_.empty() || embeds_hidden_size_ == 0) {
+      return 0;
+    }
+    return cached_inputs_embeds_[0].size() / embeds_hidden_size_;
+  }
+  return cached_input_ids_.empty() ? 0 : cached_input_ids_[0].size();
+}
+
+std::optional<std::string> StatefulChatHistoryCache::InspectStep(
+    const ov::Tensor& primary_tensor,
+    const ov::Tensor* position_ids_tensor,
+    bool& out_will_replay_and_reset) const {
+  out_will_replay_and_reset = false;
+
+  const auto expected_type = is_embeds_ ? ov::element::f32 : ov::element::i64;
+  if (primary_tensor.get_element_type() != expected_type) {
+    return std::format("Full chat history caching expected element type {}, got {}",
+                       expected_type.to_string(), primary_tensor.get_element_type().to_string());
+  }
+
+  const auto primary_shape = primary_tensor.get_shape();
+  const size_t expected_rank = is_embeds_ ? 3 : 2;
+  if (primary_shape.size() != expected_rank) {
+    return std::format("Primary sequence tensor must have rank {}, got rank {}",
+                       expected_rank, primary_shape.size());
+  }
+  if (primary_shape[0] == 0) {
+    return "Primary sequence tensor batch dimension must be positive";
+  }
+  if (is_embeds_ && (embeds_hidden_size_ == 0 || primary_shape[2] != embeds_hidden_size_)) {
+    return std::format("'inputs_embeds' hidden-size dimension ({}) mismatches expected {}",
+                       primary_shape[2], embeds_hidden_size_);
+  }
+
+  const size_t cached_batch = CachedBatchSize();
+  if (cached_batch != 0 && primary_shape[0] != cached_batch) {
+    return std::format(
+        "Full chat history caching requires a constant batch size across steps (cached {}, got {})",
+        cached_batch, primary_shape[0]);
+  }
+
+  if (has_position_ids_ && position_ids_tensor != nullptr) {
+    if (position_ids_tensor->get_element_type() != ov::element::i64) {
+      return std::format("'position_ids' tensor must have element type i64, got {}",
+                         position_ids_tensor->get_element_type().to_string());
+    }
+    const auto pos_shape = position_ids_tensor->get_shape();
+    if (pos_shape.size() != 2) {
+      return std::format("'position_ids' tensor must have rank 2, got rank {}", pos_shape.size());
+    }
+    if (pos_shape[0] == 0) {
+      return "'position_ids' batch dimension must be positive";
+    }
+    if (pos_shape[1] != primary_shape[1]) {
+      return std::format("'position_ids' sequence length ({}) mismatches primary sequence length ({})",
+                         pos_shape[1], primary_shape[1]);
+    }
+    if (!cached_position_ids_.empty() && pos_shape[0] != cached_position_ids_.size()) {
+      return std::format("'position_ids' batch size changed across steps (cached {}, got {})",
+                         cached_position_ids_.size(), pos_shape[0]);
+    }
+  }
+
+  const size_t current_token_count = primary_shape[1];
+  const size_t existing_seq_len = CachedSeqLen();
+  out_will_replay_and_reset = (current_token_count > 1) && (existing_seq_len > 0);
+  return std::nullopt;
+}
+
+namespace {
+
+template <typename T>
+void AppendRowsFromTensor(const ov::Tensor& tensor,
+                          size_t batch,
+                          size_t row_elems,
+                          std::vector<std::vector<T>>& cache) {
+  if (cache.empty()) {
+    cache.resize(batch);
+  }
+  if (row_elems == 0) {
+    return;
+  }
+  if (batch == 1) {
+    auto& row = cache[0];
+    const size_t old_size = row.size();
+    OVEP_ENFORCE(row_elems <= row.max_size() - old_size, "StatefulChatHistoryCache: cache size overflow");
+    row.resize(old_size + row_elems);
+    // Remote inputs require a device-to-host copy before chat history can read them.
+    ov::Tensor host_view(tensor.get_element_type(), tensor.get_shape(), row.data() + old_size);
+    tensor.copy_to(host_view);
+    return;
+  }
+
+  ov::Tensor host_copy;
+  const T* src = nullptr;
+  if (tensor.is<ov::RemoteTensor>()) {
+    host_copy = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(host_copy);
+    src = host_copy.data<T>();
+  } else {
+    src = tensor.data<T>();
+  }
+  for (size_t b = 0; b < batch; ++b) {
+    auto& row = cache[b];
+    const size_t old_size = row.size();
+    OVEP_ENFORCE(row_elems <= row.max_size() - old_size, "StatefulChatHistoryCache: cache size overflow");
+    row.resize(old_size + row_elems);
+    std::memcpy(row.data() + old_size, src + b * row_elems, row_elems * sizeof(T));
+  }
+}
+
+}  // namespace
+
+void StatefulChatHistoryCache::AppendStep(const ov::Tensor& primary_tensor,
+                                          const ov::Tensor* position_ids_tensor) {
+  const auto primary_shape = primary_tensor.get_shape();
+  const size_t batch = primary_shape[0];
+  const size_t seq = primary_shape[1];
+
+  if (is_embeds_) {
+    AppendRowsFromTensor(primary_tensor, batch, seq * embeds_hidden_size_, cached_inputs_embeds_);
+  } else {
+    AppendRowsFromTensor(primary_tensor, batch, seq, cached_input_ids_);
+  }
+
+  if (has_position_ids_ && position_ids_tensor != nullptr) {
+    const auto pos_shape = position_ids_tensor->get_shape();
+    AppendRowsFromTensor(*position_ids_tensor, pos_shape[0], pos_shape[1], cached_position_ids_);
+  }
+}
+
+ov::Tensor StatefulChatHistoryCache::BuildPrimaryReplayTensor(const ov::element::Type& element_type) const {
+  const size_t batch = CachedBatchSize();
+  const size_t seq = CachedSeqLen();
+  if (is_embeds_) {
+    ov::Tensor out(element_type, {batch, seq, embeds_hidden_size_});
+    auto* dst = out.data<float>();
+    const size_t row_elems = seq * embeds_hidden_size_;
+    for (size_t b = 0; b < batch; ++b) {
+      if (row_elems > 0) {
+        std::memcpy(dst + b * row_elems, cached_inputs_embeds_[b].data(), row_elems * sizeof(float));
+      }
+    }
+    return out;
+  }
+
+  ov::Tensor out(element_type, {batch, seq});
+  auto* dst = out.data<int64_t>();
+  for (size_t b = 0; b < batch; ++b) {
+    if (seq > 0) {
+      std::memcpy(dst + b * seq, cached_input_ids_[b].data(), seq * sizeof(int64_t));
+    }
+  }
+  return out;
+}
+
+ov::Tensor StatefulChatHistoryCache::BuildPositionIdsReplayTensor(const ov::element::Type& element_type) const {
+  const size_t batch = cached_position_ids_.size();
+  const size_t seq = batch > 0 ? cached_position_ids_[0].size() : 0;
+  ov::Tensor out(element_type, {batch, seq});
+  auto* dst = out.data<int64_t>();
+  for (size_t b = 0; b < batch; ++b) {
+    if (seq > 0) {
+      std::memcpy(dst + b * seq, cached_position_ids_[b].data(), seq * sizeof(int64_t));
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> StatefulChatHistoryCache::Rewind(size_t index) {
+  if (index == 0) {
+    cached_input_ids_.clear();
+    cached_inputs_embeds_.clear();
+    cached_position_ids_.clear();
+    return std::nullopt;
+  }
+
+  if (is_embeds_) {
+    if (embeds_hidden_size_ != 0 && index > std::numeric_limits<size_t>::max() / embeds_hidden_size_) {
+      return "KVCacheRewind: 'index * embeds_hidden_size_' would overflow";
+    }
+    const size_t target_elems = index * embeds_hidden_size_;
+    for (auto& row : cached_inputs_embeds_) {
+      if (row.size() > target_elems) {
+        row.resize(target_elems);
+      }
+    }
+  } else {
+    for (auto& row : cached_input_ids_) {
+      if (row.size() > index) {
+        row.resize(index);
+      }
+    }
+  }
+
+  for (auto& row : cached_position_ids_) {
+    if (row.size() > index) {
+      row.resize(index);
+    }
+  }
+
+  return std::nullopt;
 }
 
 // Parse tensor names into components for pattern matching
@@ -322,11 +849,53 @@ void PatchStatefulDecoder(std::shared_ptr<ov::Model> model, const bool should_ad
 
   std::map<std::string, std::string> input_output_map = MatchKVTensors(key_value_input_names, parsed_key_value_input, key_value_output_names, parsed_key_value_output);
 
+  // FuseCacheReorder builds a single rank-4 dst_idx from key_value_input_names[0] and applies it to every
+  // cache input; disable it for non-rank-4, dynamic head/head_dim, or mismatched shapes/symbols.
+  // When both seq-dim symbols are absent (e.g., stripped by ONNX FE / OVEP delegate), allow reorder
+  // and validate runtime state shapes and indices only when an actual reorder is requested.
+  bool can_add_kvcache_reorder = should_add_kvcache_reorder;
+  if (can_add_kvcache_reorder) {
+    const auto& first_input = model->input(key_value_input_names[0]);
+    const auto& first_shape = first_input.get_partial_shape();
+    if (!first_shape.rank().is_static() || first_shape.rank().get_length() != 4 ||
+        !first_shape[1].is_static() || !first_shape[3].is_static() ||
+        !HasCompatibleSequenceAxis2Consumers(first_input)) {
+      can_add_kvcache_reorder = false;
+    } else {
+      for (size_t i = 1; i < key_value_input_names.size(); ++i) {
+        const auto& kv_input = model->input(key_value_input_names[i]);
+        const auto& shape = kv_input.get_partial_shape();
+        if (shape != first_shape) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+        if (first_shape[0].is_dynamic() &&
+            (first_shape[0].has_symbol() != shape[0].has_symbol() ||
+             (first_shape[0].has_symbol() &&
+              !ov::symbol::are_equal(first_shape[0].get_symbol(), shape[0].get_symbol())))) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+        if (first_shape[2].is_dynamic() &&
+            (first_shape[2].has_symbol() != shape[2].has_symbol() ||
+             (first_shape[2].has_symbol() &&
+              !ov::symbol::are_equal(first_shape[2].get_symbol(), shape[2].get_symbol())))) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+        if (!HasCompatibleSequenceAxis2Consumers(kv_input)) {
+          can_add_kvcache_reorder = false;
+          break;
+        }
+      }
+    }
+  }
+
   // By default, batch is the 0 - th but chatglm uses 1 - st dimension as batch
   // TODO(ryan): Deduce from a model via ordinal reshape(? ) and topology
   // batch_dim = 1 if config.model_type == "chatglm" and not hasattr(config, "rope_ratio") else 0
   auto batch_dim = 0;
-  FuseCacheReorder(model, not_kv_inputs, key_value_input_names, batch_dim, should_add_kvcache_reorder);
+  FuseCacheReorder(model, not_kv_inputs, key_value_input_names, batch_dim, can_add_kvcache_reorder);
   MakeStateful(model, input_output_map);
 }
 
