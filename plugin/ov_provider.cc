@@ -285,8 +285,50 @@ const char* OpenVINOEpPlugin::GetCompiledModelCompatibilityInfo(const OrtGraph* 
   return cached_compatibility_info_.c_str();
 }
 
+// As of OpenVINO 2026.5, the GPU plugin fails to compile DeformConv with dynamic shapes or asymmetric pads, and
+// silently returns wrong results when group and offset_group are both greater than 1. Meta devices may pick the GPU.
+// The NPU is untested.
+static bool IsDeformConvSupported(const Ort::ConstNode& node, const OvDevice& device) {
+  if (device.IsDeviceType("CPU")) {
+    return true;
+  }
+  if (device.Contains("NPU")) {
+    return false;
+  }
+
+  const std::vector<Ort::ConstValueInfo> inputs = node.GetInputs();
+  for (const size_t index : {size_t{0}, size_t{2}}) {  // X and offset; the output shape follows from them
+    const auto shape = inputs[index].TypeInfo().GetTensorTypeAndShapeInfo().GetShape();
+    if (shape.empty() || std::ranges::any_of(shape, [](int64_t dim) { return dim < 0; })) {
+      return false;
+    }
+  }
+
+  auto get_attribute = [&node](const char* name) {
+    Ort::ConstOpAttr attribute;
+    Ort::ThrowOnError(node.GetAttributeByName(name, attribute));
+    return attribute;
+  };
+
+  int64_t group = 1;
+  int64_t offset_group = 1;
+  Ort::ThrowOnError(get_attribute("group").GetValue(group));
+  Ort::ThrowOnError(get_attribute("offset_group").GetValue(offset_group));
+  if (group > 1 && offset_group > 1) {
+    return false;
+  }
+
+  std::vector<int64_t> pads;
+  if (const auto attribute = get_attribute("pads")) {
+    Ort::ThrowOnError(attribute.GetValueArray(pads));
+  }
+  const auto middle = pads.begin() + pads.size() / 2;
+  return std::equal(pads.begin(), middle, middle, pads.end());
+}
+
 // Checks that a node and all nodes within its subgraphs (If/Loop/Scan) are supported.
-static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOEpProviderOptions& options) {
+static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOEpProviderOptions& options,
+                                     const OvDevice& device) {
   // The hint only adds support; it must not veto GQA once the supported-op list enables it.
   const bool gqa_opt_in = options.hint_enable_gqa_ &&
                           node.GetOperatorType() == std::string_view{"GroupQueryAttention"} &&
@@ -295,10 +337,13 @@ static bool NodeAndSubnodesSupported(const Ort::ConstNode& node, const OpenVINOE
   if (!SupportedOps::Get().IsOpSupported(node) && !gqa_opt_in) {
     return false;
   }
+  if (node.GetOperatorType() == std::string_view{"DeformConv"} && !IsDeformConvSupported(node, device)) {
+    return false;
+  }
 
   for (const auto& [attr_name, ort_subgraph] : node.GetSubgraphs()) {
     for (const auto& sub_node : Ort::ConstGraph{ort_subgraph}.GetNodes()) {
-      if (!NodeAndSubnodesSupported(sub_node, options)) {
+      if (!NodeAndSubnodesSupported(sub_node, options, device)) {
         return false;
       }
     }
@@ -345,7 +390,8 @@ OrtStatus* OpenVINOEpPlugin::GetCapability(const OrtGraph* graph, OrtEpGraphSupp
     std::vector<const OrtNode*> supported_nodes;
     for (const auto& node : nodes) {
       // We still check for ep context node since there might be ep context nodes from other providers and we want to skip those.
-      if (!EpContextNode::IsEpContextNode(node) && NodeAndSubnodesSupported(node, options_.provider_options_)) {
+      if (!EpContextNode::IsEpContextNode(node) &&
+          NodeAndSubnodesSupported(node, options_.provider_options_, ov_device_)) {
         supported_nodes.push_back(node);
       } else {
         // Flush accumulated supported nodes before the break

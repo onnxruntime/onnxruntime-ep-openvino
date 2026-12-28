@@ -71,6 +71,7 @@ static const std::vector<SupportedOp> kAllSupportedOps = {
     {OpenVINOVersion(2024, 4), "Cosh", kDefaultDomain},
     {OpenVINOVersion(2024, 4), "Crop", kDefaultDomain},
     {OpenVINOVersion(2024, 4), "CumSum", kDefaultDomain},
+    {OpenVINOVersion(2026, 5), "DeformConv", kDefaultDomain},
     {OpenVINOVersion(2024, 4), "DepthToSpace", kDefaultDomain},
     {OpenVINOVersion(2024, 4), "DequantizeLinear", kDefaultDomain},
     {OpenVINOVersion(2024, 4), "DFT", kDefaultDomain},
